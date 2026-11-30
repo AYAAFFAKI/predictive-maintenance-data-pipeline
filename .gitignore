@@ -6,3 +6,4 @@ data/quarantine/*
 data/staging/*
 data/landing/*
 data/stream/*
+config/airflow.cfg
