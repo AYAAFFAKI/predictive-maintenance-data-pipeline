@@ -1,0 +1,8 @@
+.env
+logs/
+data/db/*.db
+data/output/*
+data/quarantine/*
+data/staging/*
+data/landing/*
+data/stream/*
