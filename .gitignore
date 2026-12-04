@@ -7,3 +7,7 @@ data/staging/*
 data/landing/*
 data/stream/*
 config/airflow.cfg
+# Sources generees automatiquement
+/data/source/releves.csv
+/data/source/releves.json
+/data/source/releves.txt
