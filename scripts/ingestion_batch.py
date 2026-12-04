@@ -15,7 +15,10 @@ est placée sous `if __name__ == "__main__":`.
 import csv
 import hashlib
 import json
+import os
 import shutil
+import tempfile
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -130,35 +133,185 @@ def _chemin_metadonnees_pour_archive(chemin_archive: Path) -> Path:
     return chemin_archive.parent / f"{chemin_archive.stem}_metadata.json"
 
 
-def _chemin_registre_landing(dossier_landing: Path) -> Path:
-    """Retourne le chemin du registre persistant des dates de réception Landing."""
+def _dossier_registre_landing(dossier_landing: Path) -> Path:
+    """Retourne le dossier contenant un fichier d'arrivée par (nom, SHA-256)."""
+    return dossier_landing.parent / f".{dossier_landing.name}_arrivees"
+
+
+def _chemin_entree_registre_landing(
+    dossier_landing: Path,
+    nom_fichier_landing: str,
+    sha256_fichier: str,
+) -> Path:
+    """Retourne le chemin individuel d'enregistrement de date d'arrivée."""
+    return _dossier_registre_landing(dossier_landing) / f"{nom_fichier_landing}__{sha256_fichier}.json"
+
+
+def _chemin_ancien_registre_landing(dossier_landing: Path) -> Path:
+    """Retourne le chemin de l'ancien registre unique (pour migration compatible)."""
     return dossier_landing.parent / f".{dossier_landing.name}_arrivees.json"
 
 
-def _charger_registre_landing(chemin_registre: Path) -> dict[str, str]:
-    """Charge le registre des dates de réception Landing s'il existe."""
-    if not chemin_registre.is_file():
-        return {}
-    with open(chemin_registre, "r", encoding="utf-8") as fichier:
-        donnees = json.load(fichier)
-    if not isinstance(donnees, dict):
-        raise ValueError(f"Registre Landing invalide : {chemin_registre}")
-    return donnees
+def _publier_atomique_sans_ecrasement(chemin_temp: Path, chemin_cible: Path) -> bool:
+    """
+    Publie `chemin_temp` vers `chemin_cible` sans jamais écraser un fichier existant.
+
+    1. Tente d'abord `os.link` (atomique sur Windows NTFS et Linux).
+    2. Si `os.link` n'est pas pris en charge (OSError hors FileExistsError),
+       utilise un fichier verrou exclusif (`O_CREAT | O_EXCL`) avant de vérifier
+       l'existence puis publier via `os.replace`.
+
+    Retourne True si ce appel a créé `chemin_cible`, False si `chemin_cible` existait déjà.
+    """
+    try:
+        os.link(chemin_temp, chemin_cible)
+        return True
+    except FileExistsError:
+        return False
+    except OSError:
+        chemin_verrou = chemin_cible.parent / f".{chemin_cible.name}.lock"
+        fin_attente = time.monotonic() + 5.0
+        verrou_acquis = False
+
+        while not verrou_acquis:
+            try:
+                lock_fd = os.open(
+                    chemin_verrou, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o666
+                )
+                os.close(lock_fd)
+                verrou_acquis = True
+            except FileExistsError:
+                if time.monotonic() >= fin_attente:
+                    raise TimeoutError(
+                        f"Délai dépassé en attente du verrou atomique pour '{chemin_cible}'."
+                    )
+                time.sleep(0.01)
+
+        try:
+            if chemin_cible.exists():
+                return False
+            os.replace(chemin_temp, chemin_cible)
+            return True
+        finally:
+            chemin_verrou.unlink(missing_ok=True)
+
+
+def _ecriture_atomique_exclusive_json(chemin_cible: Path, donnees: dict) -> None:
+    """
+    Écrit un JSON atomiquement sans écraser un fichier déjà créé concurremment.
+    Si une autre tâche a déjà créé `chemin_cible`, on conserve le premier fichier.
+    """
+    chemin_cible.parent.mkdir(parents=True, exist_ok=True)
+    fd, chemin_temp = tempfile.mkstemp(
+        prefix=f".tmp_{chemin_cible.stem}_",
+        suffix=".json",
+        dir=str(chemin_cible.parent),
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fichier_temp:
+            json.dump(donnees, fichier_temp, indent=2, ensure_ascii=False)
+        _publier_atomique_sans_ecrasement(Path(chemin_temp), chemin_cible)
+    finally:
+        if os.path.exists(chemin_temp):
+            os.remove(chemin_temp)
+
+
+def _copie_atomique_protegee(
+    chemin_source: Path,
+    chemin_cible: Path,
+    sha256_attendu: str,
+) -> str:
+    """
+    Copie un fichier via un fichier temporaire puis publication atomique.
+
+    Retourne 'cree' si la cible a été créée, ou 'existant_identique' si un accès
+    concurrent a déjà créé exactement le même contenu. Lève FileExistsError si
+    la cible existe avec un contenu différent.
+    """
+    chemin_cible.parent.mkdir(parents=True, exist_ok=True)
+    fd, chemin_temp = tempfile.mkstemp(
+        prefix=f".tmp_{chemin_cible.stem}_",
+        suffix=chemin_cible.suffix,
+        dir=str(chemin_cible.parent),
+    )
+    os.close(fd)
+    try:
+        shutil.copy2(chemin_source, chemin_temp)
+        if _publier_atomique_sans_ecrasement(Path(chemin_temp), chemin_cible):
+            return "cree"
+        if calculer_sha256(chemin_cible) == sha256_attendu:
+            return "existant_identique"
+        raise FileExistsError(
+            f"Conflit concurrent détecté sur '{chemin_cible}' : "
+            f"un fichier différent a déjà été créé."
+        )
+    finally:
+        if os.path.exists(chemin_temp):
+            os.remove(chemin_temp)
+
+
+def _lire_date_landing(
+    dossier_landing: Path,
+    nom_fichier_landing: str,
+    sha256_fichier: str,
+) -> str | None:
+    """
+    Lit la date initiale de réception depuis le registre individuel, ou depuis
+    l'ancien registre unique (avec migration sans suppression de l'ancien fichier).
+    """
+    chemin_entree = _chemin_entree_registre_landing(
+        dossier_landing, nom_fichier_landing, sha256_fichier
+    )
+    if chemin_entree.is_file():
+        with open(chemin_entree, "r", encoding="utf-8") as fichier:
+            return json.load(fichier).get("date_arrivee")
+
+    ancien_registre = _chemin_ancien_registre_landing(dossier_landing)
+    if ancien_registre.is_file():
+        with open(ancien_registre, "r", encoding="utf-8") as fichier:
+            donnees = json.load(fichier)
+        if isinstance(donnees, dict):
+            date_historique = donnees.get(f"{nom_fichier_landing}::{sha256_fichier}")
+            if date_historique is not None:
+                _ecriture_atomique_exclusive_json(
+                    chemin_entree,
+                    {
+                        "nom_fichier": nom_fichier_landing,
+                        "sha256": sha256_fichier,
+                        "date_arrivee": date_historique,
+                    },
+                )
+                return date_historique
+
+    return None
 
 
 def _enregistrer_date_landing(
-    chemin_registre: Path,
+    dossier_landing: Path,
     nom_fichier_landing: str,
     sha256_fichier: str,
     date_utc: str,
-) -> None:
-    """Persiste la date initiale de réception en Landing pour un fichier et son SHA-256."""
-    registre = _charger_registre_landing(chemin_registre)
-    cle = f"{nom_fichier_landing}::{sha256_fichier}"
-    if cle not in registre:
-        registre[cle] = date_utc
-        with open(chemin_registre, "w", encoding="utf-8") as fichier:
-            json.dump(registre, fichier, indent=2, ensure_ascii=False)
+) -> str:
+    """
+    Persiste de façon sûre la date initiale d'arrivée dans un fichier individuel
+    dédié à (nom_fichier, sha256) et retourne la date retenue.
+    """
+    date_existante = _lire_date_landing(dossier_landing, nom_fichier_landing, sha256_fichier)
+    if date_existante is not None:
+        return date_existante
+
+    chemin_entree = _chemin_entree_registre_landing(
+        dossier_landing, nom_fichier_landing, sha256_fichier
+    )
+    _ecriture_atomique_exclusive_json(
+        chemin_entree,
+        {
+            "nom_fichier": nom_fichier_landing,
+            "sha256": sha256_fichier,
+            "date_arrivee": date_utc,
+        },
+    )
+    return _lire_date_landing(dossier_landing, nom_fichier_landing, sha256_fichier) or date_utc
 
 
 def deposer_landing(
@@ -168,13 +321,10 @@ def deposer_landing(
     """
     Copie un fichier source vers la zone Landing sans modifier la source.
 
-    - Si le fichier n'existe pas encore dans Landing : copie directe et enregistrement
-      persistant de sa date initiale de réception.
-    - S'il existe déjà avec la même empreinte SHA-256 : aucun écrasement et
-      réutilisation de la date de réception persistée (ou None si absente).
-    - S'il existe déjà avec un contenu différent : versionnement par préfixe SHA-256,
-      avec détection explicite de collision si le fichier versionné cible existe
-      déjà avec une empreinte différente (aucun écrasement).
+    - Utilise une copie atomique protégée et un enregistrement d'arrivée individuel
+      par (nom_fichier, SHA-256) pour éviter toute perte sous accès concurrents.
+    - En cas de conflit de contenu sur le même nom : versionnement SHA-256 avec
+      détection explicite de collision.
     """
     chemin_source = Path(chemin_source)
     dossier_landing = Path(dossier_landing)
@@ -182,9 +332,6 @@ def deposer_landing(
         raise FileNotFoundError(f"Fichier source introuvable : {chemin_source}")
 
     dossier_landing.mkdir(parents=True, exist_ok=True)
-    chemin_registre = _chemin_registre_landing(dossier_landing)
-    registre = _charger_registre_landing(chemin_registre)
-
     sha256_source = calculer_sha256(chemin_source)
     chemin_cible = dossier_landing / chemin_source.name
     conflit_versionne = False
@@ -193,34 +340,62 @@ def deposer_landing(
         sha256_existant = calculer_sha256(chemin_cible)
         if sha256_existant == sha256_source:
             statut_landing = "deja_present"
-            date_reception_utc = registre.get(f"{chemin_cible.name}::{sha256_source}")
+            date_reception_utc = _lire_date_landing(
+                dossier_landing, chemin_cible.name, sha256_source
+            )
         else:
-            # Conflit de nom avec contenu différent : versionnement déterministe par SHA-256
             conflit_versionne = True
             chemin_cible = dossier_landing / _nom_versionne(chemin_source.name, sha256_source)
             if chemin_cible.exists():
-                sha256_version_existante = calculer_sha256(chemin_cible)
-                if sha256_version_existante != sha256_source:
+                if calculer_sha256(chemin_cible) != sha256_source:
                     raise FileExistsError(
                         f"Collision détectée dans Landing sur '{chemin_cible}' : "
                         f"un fichier versionné existe déjà avec une empreinte SHA-256 différente."
                     )
                 statut_landing = "deja_present"
-                date_reception_utc = registre.get(f"{chemin_cible.name}::{sha256_source}")
-            else:
-                shutil.copy2(chemin_source, chemin_cible)
-                statut_landing = "depose_versionne"
-                date_reception_utc = datetime.now(timezone.utc).isoformat(timespec="seconds")
-                _enregistrer_date_landing(
-                    chemin_registre, chemin_cible.name, sha256_source, date_reception_utc
+                date_reception_utc = _lire_date_landing(
+                    dossier_landing, chemin_cible.name, sha256_source
                 )
+            else:
+                etat_copie = _copie_atomique_protegee(chemin_source, chemin_cible, sha256_source)
+                if etat_copie == "cree":
+                    statut_landing = "depose_versionne"
+                    date_courante = datetime.now(timezone.utc).isoformat(timespec="seconds")
+                    date_reception_utc = _enregistrer_date_landing(
+                        dossier_landing, chemin_cible.name, sha256_source, date_courante
+                    )
+                else:
+                    statut_landing = "deja_present"
+                    date_reception_utc = _lire_date_landing(
+                        dossier_landing, chemin_cible.name, sha256_source
+                    )
+                    for _ in range(4):
+                        if date_reception_utc is not None:
+                            break
+                        time.sleep(0.05)
+                        date_reception_utc = _lire_date_landing(
+                            dossier_landing, chemin_cible.name, sha256_source
+                        )
     else:
-        shutil.copy2(chemin_source, chemin_cible)
-        statut_landing = "depose"
-        date_reception_utc = datetime.now(timezone.utc).isoformat(timespec="seconds")
-        _enregistrer_date_landing(
-            chemin_registre, chemin_cible.name, sha256_source, date_reception_utc
-        )
+        etat_copie = _copie_atomique_protegee(chemin_source, chemin_cible, sha256_source)
+        if etat_copie == "cree":
+            statut_landing = "depose"
+            date_courante = datetime.now(timezone.utc).isoformat(timespec="seconds")
+            date_reception_utc = _enregistrer_date_landing(
+                dossier_landing, chemin_cible.name, sha256_source, date_courante
+            )
+        else:
+            statut_landing = "deja_present"
+            date_reception_utc = _lire_date_landing(
+                dossier_landing, chemin_cible.name, sha256_source
+            )
+            for _ in range(4):
+                if date_reception_utc is not None:
+                    break
+                time.sleep(0.05)
+                date_reception_utc = _lire_date_landing(
+                    dossier_landing, chemin_cible.name, sha256_source
+                )
 
     return {
         "chemin_landing": chemin_cible,
@@ -264,6 +439,10 @@ def archiver_bronze(
     if chemin_archive.exists():
         sha256_existant = calculer_sha256(chemin_archive)
         if sha256_existant == sha256_landing:
+            for _ in range(4):
+                if chemin_meta.is_file():
+                    break
+                time.sleep(0.05)
             if not chemin_meta.is_file():
                 raise FileNotFoundError(
                     f"Incohérence détectée : l'archive Bronze '{chemin_archive}' existe "
@@ -301,8 +480,25 @@ def archiver_bronze(
                 "conflit_versionne": True,
             }
 
-    # Copie binaire exacte vers Bronze
-    shutil.copy2(chemin_landing, chemin_archive)
+    # Copie binaire atomique et protégée vers Bronze
+    etat_copie = _copie_atomique_protegee(chemin_landing, chemin_archive, sha256_landing)
+    if etat_copie == "existant_identique":
+        for _ in range(4):
+            if chemin_meta.is_file():
+                break
+            time.sleep(0.05)
+        if not chemin_meta.is_file():
+            raise FileNotFoundError(
+                f"Incohérence détectée : l'archive Bronze '{chemin_archive}' existe "
+                f"sans fichier de métadonnées associé ({chemin_meta})."
+            )
+        return {
+            "chemin_bronze": chemin_archive,
+            "chemin_metadonnees": chemin_meta,
+            "sha256": sha256_landing,
+            "statut": "deja_archive",
+            "conflit_versionne": conflit_versionne,
+        }
     date_archivage_utc = datetime.now(timezone.utc).isoformat(timespec="seconds")
 
     return {
@@ -328,7 +524,7 @@ def creer_metadonnees(
     dossier_racine: Path = RACINE_PROJET,
     conflit_versionne: bool = False,
 ) -> dict:
-    """Crée et enregistre le fichier JSON de métadonnées séparé pour une archive Bronze."""
+    """Crée et enregistre atomiquement le fichier JSON de métadonnées pour une archive."""
     metadonnees = {
         "nom_fichier": nom_fichier,
         "source": format_source,
@@ -342,9 +538,9 @@ def creer_metadonnees(
         "empreinte_sha256": sha256_fichier,
         "conflit_versionne": conflit_versionne,
     }
-    with open(chemin_metadonnees, "w", encoding="utf-8") as fichier_meta:
-        json.dump(metadonnees, fichier_meta, indent=2, ensure_ascii=False)
-    return metadonnees
+    _ecriture_atomique_exclusive_json(chemin_metadonnees, metadonnees)
+    with open(chemin_metadonnees, "r", encoding="utf-8") as fichier_meta:
+        return json.load(fichier_meta)
 
 
 def _verifier_integrite_archive(
@@ -433,28 +629,147 @@ def _verifier_integrite_archive(
     return sha_bronze, taille_bronze
 
 
-def ingerer_fichier(
+def _est_fichier_technique_ou_exclu(chemin: Path) -> bool:
+    """Exclut métadonnées, temporaires, registres cachés et fichiers de démo."""
+    nom = chemin.name
+    return (
+        nom.startswith(".")
+        or nom.startswith("~")
+        or nom.endswith("_metadata.json")
+        or nom.endswith(".tmp")
+        or "demo_csv" in chemin.parts
+    )
+
+
+def detecter_fichiers_landing(
+    dossier_landing: Path = DOSSIER_LANDING_BATCH_DEFAUT,
+    dossier_source: Path = DOSSIER_SOURCE_DEFAUT,
+    dossier_bronze: Path = DOSSIER_BRONZE_BATCH_DEFAUT,
+    fichiers_autorises: tuple[str, ...] = FICHIERS_BATCH_AUTORISES,
+    dossier_racine: Path = RACINE_PROJET,
+) -> dict:
+    """
+    Vérifie pour le Sensor Airflow la présence dans Landing des fichiers attendus.
+
+    - Exclut métadonnées, fichiers temporaires, registres techniques, démo et Bronze.
+    - Ne considère pas un ancien fichier obsolète (SHA-256 différent de la source
+      sans version correspondante) comme un arrivage valide.
+    - Distingue les nouveaux arrivages des fichiers déjà archivés en Bronze
+      afin de rester compatible avec une relance idempotente.
+    """
+    dossier_landing = Path(dossier_landing)
+    dossier_source = Path(dossier_source)
+    dossier_bronze = Path(dossier_bronze)
+
+    if not dossier_landing.is_dir():
+        return {
+            "pret": False,
+            "nb_attendus": len(fichiers_autorises),
+            "nb_trouves": 0,
+            "nb_nouveaux": 0,
+            "nb_deja_archives": 0,
+            "fichiers": [],
+        }
+
+    entrees_valides = []
+    nb_nouveaux = 0
+    nb_deja_archives = 0
+
+    for nom in fichiers_autorises:
+        chemin_source = dossier_source / nom
+        if not chemin_source.is_file():
+            continue
+
+        format_source = _detecter_format(chemin_source)
+        sha_source = calculer_sha256(chemin_source)
+
+        candidat_principal = dossier_landing / nom
+        candidat_versionne = dossier_landing / _nom_versionne(nom, sha_source)
+        chemin_landing_retenu = None
+
+        if (
+            candidat_principal.is_file()
+            and not _est_fichier_technique_ou_exclu(candidat_principal)
+            and calculer_sha256(candidat_principal) == sha_source
+        ):
+            chemin_landing_retenu = candidat_principal
+        elif (
+            candidat_versionne.is_file()
+            and not _est_fichier_technique_ou_exclu(candidat_versionne)
+            and calculer_sha256(candidat_versionne) == sha_source
+        ):
+            chemin_landing_retenu = candidat_versionne
+
+        if chemin_landing_retenu is None:
+            # Fichier attendu absent ou ancien fichier obsolète non correspondant
+            continue
+
+        # Vérifie si cette empreinte est déjà archivée avec ses métadonnées dans Bronze
+        sous_dossier_bronze = dossier_bronze / format_source.lower()
+        archive_principale = sous_dossier_bronze / nom
+        archive_versionnee = sous_dossier_bronze / _nom_versionne(nom, sha_source)
+
+        deja_archive = False
+        for archive_cand in (archive_principale, archive_versionnee):
+            meta_cand = _chemin_metadonnees_pour_archive(archive_cand)
+            if (
+                archive_cand.is_file()
+                and meta_cand.is_file()
+                and calculer_sha256(archive_cand) == sha_source
+            ):
+                deja_archive = True
+                break
+
+        if deja_archive:
+            nb_deja_archives += 1
+        else:
+            nb_nouveaux += 1
+
+        entrees_valides.append({
+            "nom_fichier": nom,
+            "format": format_source,
+            "chemin_source": _chemin_relatif(chemin_source, dossier_racine),
+            "chemin_landing": _chemin_relatif(chemin_landing_retenu, dossier_racine),
+            "sha256": sha_source,
+            "nouvel_arrivage": not deja_archive,
+        })
+
+    pret = len(entrees_valides) == len(fichiers_autorises)
+    return {
+        "pret": pret,
+        "nb_attendus": len(fichiers_autorises),
+        "nb_trouves": len(entrees_valides),
+        "nb_nouveaux": nb_nouveaux,
+        "nb_deja_archives": nb_deja_archives,
+        "fichiers": entrees_valides,
+    }
+
+
+def archiver_depuis_landing(
     chemin_source: Path | str,
+    chemin_landing: Path | str,
     dossier_landing: Path = DOSSIER_LANDING_BATCH_DEFAUT,
     dossier_bronze: Path = DOSSIER_BRONZE_BATCH_DEFAUT,
     dossier_racine: Path = RACINE_PROJET,
+    conflit_versionne_landing: bool = False,
+    date_arrivee_connue: str | None = None,
     lever_si_erreur: bool = False,
 ) -> dict:
     """
-    Exécute l'ingestion complète d'un fichier (Source -> Landing -> Bronze + métadonnées)
-    et retourne un dictionnaire récapitulatif sérialisable en JSON.
-
-    Pour une tâche Airflow en Dynamic Task Mapping avec Retry, passer
-    `lever_si_erreur=True` afin qu'une erreur technique fasse échouer la tâche.
+    Archive un fichier déjà présent dans Landing vers Bronze et valide ses métadonnées.
+    Permet de séparer l'étape dépôt Landing du traitement dynamique Bronze.
     """
     chemin_source = Path(chemin_source)
+    chemin_landing = Path(chemin_landing)
+    dossier_landing = Path(dossier_landing)
+    dossier_bronze = Path(dossier_bronze)
     nom_fichier = chemin_source.name
 
     try:
         format_source = _detecter_format(chemin_source)
     except Exception as exc:
         if lever_si_erreur:
-            raise RuntimeError(f"Erreur d'ingestion pour '{nom_fichier}' : {exc}") from exc
+            raise RuntimeError(f"Erreur d'archivage pour '{nom_fichier}' : {exc}") from exc
         return {
             "nom_fichier": nom_fichier,
             "format": None,
@@ -469,9 +784,8 @@ def ingerer_fichier(
         }
 
     try:
-        info_landing = deposer_landing(chemin_source, dossier_landing=dossier_landing)
         info_bronze = archiver_bronze(
-            info_landing["chemin_landing"],
+            chemin_landing,
             format_source=format_source,
             dossier_bronze=dossier_bronze,
             nom_original=nom_fichier,
@@ -480,11 +794,14 @@ def ingerer_fichier(
         chemin_bronze = info_bronze["chemin_bronze"]
         chemin_meta = info_bronze["chemin_metadonnees"]
         conflit_versionne = bool(
-            info_landing["conflit_versionne"] or info_bronze["conflit_versionne"]
+            conflit_versionne_landing or info_bronze["conflit_versionne"]
         )
 
         if info_bronze["statut"] == "archive":
-            if info_landing["date_arrivee"] is None:
+            date_arrivee = date_arrivee_connue or _lire_date_landing(
+                dossier_landing, chemin_landing.name, info_bronze["sha256"]
+            )
+            if date_arrivee is None:
                 raise ValueError(
                     f"Date initiale de réception en Landing introuvable pour '{nom_fichier}' "
                     f"(aucune date n'est inventée)."
@@ -492,10 +809,10 @@ def ingerer_fichier(
             meta = creer_metadonnees(
                 nom_fichier=nom_fichier,
                 format_source=format_source,
-                date_arrivee=info_landing["date_arrivee"],
+                date_arrivee=date_arrivee,
                 date_archivage=info_bronze["date_archivage"],
                 chemin_source=chemin_source,
-                chemin_landing=info_landing["chemin_landing"],
+                chemin_landing=chemin_landing,
                 chemin_bronze=chemin_bronze,
                 chemin_metadonnees=chemin_meta,
                 sha256_fichier=info_bronze["sha256"],
@@ -513,7 +830,7 @@ def ingerer_fichier(
             nom_fichier=nom_fichier,
             format_source=format_source,
             chemin_source=chemin_source,
-            chemin_landing=info_landing["chemin_landing"],
+            chemin_landing=chemin_landing,
             chemin_bronze=chemin_bronze,
             chemin_metadonnees=chemin_meta,
             dossier_racine=dossier_racine,
@@ -534,7 +851,7 @@ def ingerer_fichier(
 
     except Exception as exc:
         if lever_si_erreur:
-            raise RuntimeError(f"Erreur d'ingestion pour '{nom_fichier}' : {exc}") from exc
+            raise RuntimeError(f"Erreur d'archivage pour '{nom_fichier}' : {exc}") from exc
         return {
             "nom_fichier": nom_fichier,
             "format": format_source,
@@ -547,6 +864,51 @@ def ingerer_fichier(
             "conflit_versionne": False,
             "erreur": str(exc),
         }
+
+
+def ingerer_fichier(
+    chemin_source: Path | str,
+    dossier_landing: Path = DOSSIER_LANDING_BATCH_DEFAUT,
+    dossier_bronze: Path = DOSSIER_BRONZE_BATCH_DEFAUT,
+    dossier_racine: Path = RACINE_PROJET,
+    lever_si_erreur: bool = False,
+) -> dict:
+    """
+    Exécute l'ingestion complète d'un fichier (Source -> Landing -> Bronze + métadonnées)
+    et retourne un dictionnaire récapitulatif sérialisable en JSON.
+    """
+    chemin_source = Path(chemin_source)
+    nom_fichier = chemin_source.name
+
+    try:
+        format_source = _detecter_format(chemin_source)
+        info_landing = deposer_landing(chemin_source, dossier_landing=dossier_landing)
+    except Exception as exc:
+        if lever_si_erreur:
+            raise RuntimeError(f"Erreur d'ingestion pour '{nom_fichier}' : {exc}") from exc
+        return {
+            "nom_fichier": nom_fichier,
+            "format": FORMATS_SUPPORTES.get(chemin_source.suffix.lower()),
+            "statut": "erreur",
+            "chemin_bronze": None,
+            "chemin_metadonnees": None,
+            "empreinte_sha256": None,
+            "taille_octets": None,
+            "date_arrivee": None,
+            "conflit_versionne": False,
+            "erreur": str(exc),
+        }
+
+    return archiver_depuis_landing(
+        chemin_source=chemin_source,
+        chemin_landing=info_landing["chemin_landing"],
+        dossier_landing=dossier_landing,
+        dossier_bronze=dossier_bronze,
+        dossier_racine=dossier_racine,
+        conflit_versionne_landing=info_landing["conflit_versionne"],
+        date_arrivee_connue=info_landing["date_arrivee"],
+        lever_si_erreur=lever_si_erreur,
+    )
 
 
 def ingerer_batch(
