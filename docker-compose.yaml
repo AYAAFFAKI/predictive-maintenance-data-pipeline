@@ -334,5 +334,21 @@ services:
       airflow-init:
         condition: service_completed_successfully
 
+  mock-api:
+    build: ./mock_api
+    ports:
+      - "127.0.0.1:5000:5000"
+    environment:
+      API_DATA_DIR: /app/data/api
+    volumes:
+      - ${AIRFLOW_PROJ_DIR:-.}/data/api:/app/data/api:ro
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:5000/health')"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 5s
+    restart: always
+
 volumes:
   postgres-db-volume:

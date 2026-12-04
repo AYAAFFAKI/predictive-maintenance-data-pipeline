@@ -11,3 +11,12 @@ config/airflow.cfg
 /data/source/releves.csv
 /data/source/releves.json
 /data/source/releves.txt
+# Couches Medallion - donnees generees
+data/bronze/*
+!data/bronze/.gitkeep
+
+data/silver/*
+!data/silver/.gitkeep
+
+data/gold/*
+!data/gold/.gitkeep
