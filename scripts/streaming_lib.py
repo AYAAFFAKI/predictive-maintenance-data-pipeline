@@ -18,6 +18,7 @@ import csv
 import os
 import re
 import tempfile
+import time
 from pathlib import Path
 
 from scripts.base_donnees import CHEMIN_BD_DEFAUT, ouvrir_connexion
@@ -154,6 +155,27 @@ def lister_lots(dossier_emission: Path = DOSSIER_EMISSION_STREAM, chemin_bd=CHEM
 
 
 # ------------------------------------------------------------------------------
+# Injection de pannes (Phase 2 : Retry / Timeout)
+# ------------------------------------------------------------------------------
+class PanneSimulee(RuntimeError):
+    """Échec volontaire pour démontrer le Retry."""
+
+
+def injecter_panne(tentative: int, echecs_avant_succes: int = 0, latence_s: int = 0, pause=time.sleep) -> None:
+    """
+    Simule un service instable :
+    - latence_s > 0 : attend (si > execution_timeout, la tâche est interrompue -> Timeout) ;
+    - les `echecs_avant_succes` premières tentatives échouent, la suivante réussit.
+    """
+    if latence_s > 0:
+        pause(latence_s)
+    if tentative <= echecs_avant_succes:
+        raise PanneSimulee(
+            f"Panne simulée : tentative {tentative}, {echecs_avant_succes} échec(s) prévu(s)"
+        )
+
+
+# ------------------------------------------------------------------------------
 # 3. Traiter un lot : Landing -> Bronze -> checkpoint
 # ------------------------------------------------------------------------------
 def _compter_lignes(chemin: Path) -> int:
@@ -167,8 +189,15 @@ def traiter_lot(
     dossier_landing: Path = DOSSIER_LANDING_STREAM,
     dossier_bronze: Path = DOSSIER_BRONZE_STREAM,
     chemin_bd=CHEMIN_BD_DEFAUT,
+    avant_checkpoint=None,
 ) -> dict:
-    """Archive un lot en Bronze (SHA-256 + métadonnées) puis enregistre son checkpoint. Idempotent."""
+    """
+    Archive un lot en Bronze (SHA-256 + métadonnées) puis enregistre son checkpoint. Idempotent.
+
+    `avant_checkpoint` : fonction optionnelle appelée APRÈS l'archivage et AVANT le checkpoint
+    (fenêtre de crash réaliste, utilisée pour injecter des pannes). Un Retry rejoue le lot sans
+    doublon : Landing et Bronze reconnaissent le même SHA-256.
+    """
     chemin_lot = Path(chemin_lot)
     lot_id = chemin_lot.stem
     udi_min, udi_max = _plage_depuis_nom(chemin_lot.name)
@@ -186,6 +215,9 @@ def traiter_lot(
         lever_si_erreur=True,
     )
     nb_lignes = _compter_lignes(chemin_lot)
+
+    if avant_checkpoint is not None:
+        avant_checkpoint()
 
     cx = _connexion(chemin_bd)
     try:
