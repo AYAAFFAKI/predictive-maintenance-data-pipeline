@@ -1,0 +1,196 @@
+"""
+Phase 4 - Étape 1 : Gestion de la base de données métier SQLite (data/db/projet.db).
+
+Ce module utilise uniquement la bibliothèque standard `sqlite3` pour ouvrir/fermer
+les connexions, initialiser les tables `bronze_lectures` et `silver_lectures` avec
+leurs contraintes SQL, exécuter des requêtes paramétrées et contrôler le contenu
+des tables.
+
+Note : cette base métier SQLite est totalement distincte de PostgreSQL, qui reste
+réservé aux métadonnées internes d'Apache Airflow.
+"""
+
+import sqlite3
+from pathlib import Path
+
+
+# ==============================================================================
+# 1. Configuration par défaut
+# ==============================================================================
+RACINE_PROJET = Path(__file__).resolve().parent.parent
+CHEMIN_BD_DEFAUT = RACINE_PROJET / "data" / "db" / "projet.db"
+
+
+# ==============================================================================
+# 2. Connexion et initialisation des tables
+# ==============================================================================
+def ouvrir_connexion(chemin_bd: Path | str = CHEMIN_BD_DEFAUT) -> sqlite3.Connection:
+    """Ouvre une connexion SQLite avec row_factory et clés étrangères activées."""
+    chemin_bd = Path(chemin_bd)
+    chemin_bd.parent.mkdir(parents=True, exist_ok=True)
+    connexion = sqlite3.connect(str(chemin_bd), timeout=30.0)
+    connexion.row_factory = sqlite3.Row
+    connexion.execute("PRAGMA foreign_keys = ON;")
+    return connexion
+
+
+def fermer_connexion(connexion: sqlite3.Connection | None) -> None:
+    """Ferme proprement une connexion SQLite si elle est ouverte."""
+    if connexion is not None:
+        connexion.close()
+
+
+def creer_tables(connexion: sqlite3.Connection) -> None:
+    """
+    Crée les tables `bronze_lectures` et `silver_lectures` dans une transaction.
+
+    La structure est prévue pour rester compatible avec les futures tables
+    `silver_machines` et `etat_pipeline` sans les créer dans ce bloc.
+    """
+    sql_bronze = """
+    CREATE TABLE IF NOT EXISTS bronze_lectures (
+        udi INTEGER PRIMARY KEY CHECK (udi >= 1),
+        product_id TEXT NOT NULL,
+        type_produit TEXT NOT NULL CHECK (type_produit IN ('L', 'M', 'H')),
+        air_temperature_k REAL NOT NULL CHECK (air_temperature_k > 0.0),
+        process_temperature_k REAL NOT NULL CHECK (process_temperature_k > 0.0),
+        rotational_speed_rpm INTEGER NOT NULL CHECK (rotational_speed_rpm >= 0),
+        torque_nm REAL NOT NULL CHECK (torque_nm >= 0.0),
+        tool_wear_min INTEGER NOT NULL CHECK (tool_wear_min >= 0),
+        machine_failure INTEGER NOT NULL CHECK (machine_failure IN (0, 1)),
+        twf INTEGER NOT NULL CHECK (twf IN (0, 1)),
+        hdf INTEGER NOT NULL CHECK (hdf IN (0, 1)),
+        pwf INTEGER NOT NULL CHECK (pwf IN (0, 1)),
+        osf INTEGER NOT NULL CHECK (osf IN (0, 1)),
+        rnf INTEGER NOT NULL CHECK (rnf IN (0, 1)),
+        machine_id TEXT NOT NULL,
+        date_mesure TEXT NOT NULL,
+        source_donnee TEXT NOT NULL,
+        fichier_source TEXT NOT NULL,
+        sha256_source TEXT NOT NULL,
+        date_chargement TEXT NOT NULL,
+        version_contrat TEXT NOT NULL
+    );
+    """
+
+    sql_silver = """
+    CREATE TABLE IF NOT EXISTS silver_lectures (
+        udi INTEGER PRIMARY KEY CHECK (udi >= 1),
+        product_id TEXT NOT NULL,
+        type_produit TEXT NOT NULL CHECK (type_produit IN ('L', 'M', 'H')),
+        temperature_air_k REAL NOT NULL CHECK (temperature_air_k > 0.0),
+        temperature_process_k REAL NOT NULL CHECK (temperature_process_k > 0.0),
+        vitesse_rotation_rpm INTEGER NOT NULL CHECK (vitesse_rotation_rpm >= 0),
+        couple_nm REAL NOT NULL CHECK (couple_nm >= 0.0),
+        usure_outil_min INTEGER NOT NULL CHECK (usure_outil_min >= 0),
+        panne_machine INTEGER NOT NULL CHECK (panne_machine IN (0, 1)),
+        twf INTEGER NOT NULL CHECK (twf IN (0, 1)),
+        hdf INTEGER NOT NULL CHECK (hdf IN (0, 1)),
+        pwf INTEGER NOT NULL CHECK (pwf IN (0, 1)),
+        osf INTEGER NOT NULL CHECK (osf IN (0, 1)),
+        rnf INTEGER NOT NULL CHECK (rnf IN (0, 1)),
+        machine_id TEXT NOT NULL,
+        date_mesure TEXT NOT NULL,
+        source_donnee TEXT NOT NULL,
+        fichier_source TEXT NOT NULL,
+        sha256_source TEXT NOT NULL,
+        date_chargement TEXT NOT NULL,
+        version_contrat TEXT NOT NULL
+    );
+    """
+
+    sql_index_machine = """
+    CREATE INDEX IF NOT EXISTS idx_silver_machine_id
+    ON silver_lectures (machine_id);
+    """
+
+    sql_index_date = """
+    CREATE INDEX IF NOT EXISTS idx_silver_date_mesure
+    ON silver_lectures (date_mesure);
+    """
+
+    with connexion:
+        connexion.execute(sql_bronze)
+        connexion.execute(sql_silver)
+        connexion.execute(sql_index_machine)
+        connexion.execute(sql_index_date)
+
+
+def initialiser_base(chemin_bd: Path | str = CHEMIN_BD_DEFAUT) -> Path:
+    """Initialise la base SQLite et crée les tables requises."""
+    chemin_bd = Path(chemin_bd)
+    connexion = ouvrir_connexion(chemin_bd)
+    try:
+        creer_tables(connexion)
+    finally:
+        fermer_connexion(connexion)
+    return chemin_bd
+
+
+def executer_sql(
+    connexion: sqlite3.Connection,
+    requete: str,
+    parametres: tuple | list = (),
+    fetch: bool = False,
+) -> list[sqlite3.Row] | None:
+    """Exécute une requête SQL paramétrée et retourne les lignes si demandé."""
+    curseur = connexion.execute(requete, parametres)
+    if fetch:
+        return curseur.fetchall()
+    return None
+
+
+def verifier_contenu_tables(chemin_bd: Path | str = CHEMIN_BD_DEFAUT) -> dict:
+    """Interroge SQLite pour produire les statistiques réelles des tables Bronze et Silver."""
+    chemin_bd = Path(chemin_bd)
+    if not chemin_bd.is_file():
+        raise FileNotFoundError(f"Base SQLite introuvable : {chemin_bd}")
+
+    connexion = ouvrir_connexion(chemin_bd)
+    try:
+        nb_bronze = connexion.execute("SELECT COUNT(*) FROM bronze_lectures").fetchone()[0]
+        nb_silver = connexion.execute("SELECT COUNT(*) FROM silver_lectures").fetchone()[0]
+        nb_udi_uniques = connexion.execute(
+            "SELECT COUNT(DISTINCT udi) FROM silver_lectures"
+        ).fetchone()[0]
+        nb_machines = connexion.execute(
+            "SELECT COUNT(DISTINCT machine_id) FROM silver_lectures"
+        ).fetchone()[0]
+        nb_pannes = connexion.execute(
+            "SELECT COALESCE(SUM(CASE WHEN panne_machine = 1 THEN 1 ELSE 0 END), 0) "
+            "FROM silver_lectures"
+        ).fetchone()[0]
+
+        repartition_machines = {
+            ligne["machine_id"]: ligne["nb"]
+            for ligne in connexion.execute(
+                "SELECT machine_id, COUNT(*) AS nb "
+                "FROM silver_lectures GROUP BY machine_id ORDER BY machine_id"
+            ).fetchall()
+        }
+        repartition_sources = {
+            ligne["source_donnee"]: ligne["nb"]
+            for ligne in connexion.execute(
+                "SELECT source_donnee, COUNT(*) AS nb "
+                "FROM silver_lectures GROUP BY source_donnee ORDER BY source_donnee"
+            ).fetchall()
+        }
+        fichiers_charges = [
+            ligne["fichier_source"]
+            for ligne in connexion.execute(
+                "SELECT DISTINCT fichier_source FROM silver_lectures ORDER BY fichier_source"
+            ).fetchall()
+        ]
+    finally:
+        fermer_connexion(connexion)
+
+    return {
+        "nb_bronze_lectures": int(nb_bronze),
+        "nb_silver_lectures": int(nb_silver),
+        "nb_udi_uniques": int(nb_udi_uniques),
+        "nb_machines_distinctes": int(nb_machines),
+        "nb_pannes_machine": int(nb_pannes),
+        "repartition_machines": repartition_machines,
+        "repartition_sources": repartition_sources,
+        "fichiers_charges": fichiers_charges,
+    }

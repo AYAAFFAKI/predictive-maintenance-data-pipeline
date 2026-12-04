@@ -14,7 +14,13 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from airflow.sdk import PokeReturnValue, dag, task
+from airflow.task.trigger_rule import TriggerRule
 
+from scripts.base_donnees import (
+    CHEMIN_BD_DEFAUT,
+    initialiser_base,
+    verifier_contenu_tables,
+)
 from scripts.ingestion_api import ingerer_api
 from scripts.ingestion_batch import (
     COLONNES_ATTENDUES,
@@ -24,11 +30,23 @@ from scripts.ingestion_batch import (
     detecter_fichiers_landing,
     lister_sources,
 )
+from scripts.quarantaine import mettre_en_quarantaine
+from scripts.transformation_silver import (
+    CHEMIN_SILVER_CSV_DEFAUT,
+    executer_pipeline_silver,
+)
+from scripts.validation_donnees import (
+    charger_contrat_donnees,
+    controler_doublons_inter_fichiers,
+    valider_fichier,
+)
 
 
 RACINE_PROJET = Path(__file__).resolve().parent.parent
 URL_API_DOCKER = "http://mock-api:5000"
 FICHIERS_BATCH_VALIDES = {"releves.csv", "releves.txt", "releves.json"}
+CHEMIN_MANIFESTE_SILVER = RACINE_PROJET / "data" / "staging" / "manifeste_valides.json"
+CHEMIN_BILAN_QUALITE = RACINE_PROJET / "data" / "output" / "bilan_qualite.json"
 
 
 @dag(
@@ -245,18 +263,236 @@ def pipeline_projet():
         return bilan
 
     @task
-    def fin(bilan_bronze: dict) -> str:
-        """Confirme la réussite de l'ingestion multisource et de la vérification Bronze."""
+    def lister_fichiers_bronze_courants(
+        resultats_batch: list[dict],
+        resume_api: dict,
+        bilan_bronze: dict,
+    ) -> list[dict]:
+        """Identifie les 12 fichiers Bronze issus du traitement courant."""
+        assert bilan_bronze["total_archives_brutes"] == 12
+        fichiers = []
+        for item in list(resultats_batch):
+            fichiers.append({
+                "nom_fichier": item["nom_fichier"],
+                "source": item["format"],
+                "chemin_bronze": item["chemin_bronze"],
+                "sha256": item["empreinte_sha256"],
+            })
+        for item in resume_api["archives"]:
+            fichiers.append({
+                "nom_fichier": item["nom_fichier"],
+                "source": "API",
+                "chemin_bronze": item["chemin_bronze"],
+                "sha256": item["empreinte_sha256"],
+            })
+        return fichiers
+
+    @task(max_active_tis_per_dagrun=2)
+    def valider_fichier_bronze(entree: dict) -> dict:
+        """
+        Valide individuellement un fichier Bronze contre le contrat de données
+        (max 2 instances simultanées). Les erreurs de qualité retournent valide=False ;
+        seules les erreurs techniques imprévues font échouer la tâche.
+        """
+        resultat = valider_fichier(
+            chemin_bronze=RACINE_PROJET / entree["chemin_bronze"],
+            format_source=entree["source"],
+            nom_fichier=entree["nom_fichier"],
+            sha256_attendu=entree["sha256"],
+            dossier_racine=RACINE_PROJET,
+        )
+        print(
+            f"[QUALITE] {resultat['nom_fichier']} | source={resultat['source']} | "
+            f"valide={resultat['valide']} | categorie={resultat['categorie_principale']} | "
+            f"releves={resultat['nb_releves']}"
+        )
+        return resultat
+
+    @task
+    def controler_doublons_et_synthese(resultats_validation: list[dict]) -> dict:
+        """
+        Contrôle de manière déterministe les doublons UDI entre fichiers conformes
+        et prépare la synthèse légère pour le Branching.
+        """
+        synthese = controler_doublons_inter_fichiers(
+            list(resultats_validation), dossier_racine=RACINE_PROJET
+        )
+        print(
+            f"[SYNTHESE] valides={len(synthese['valides'])}, "
+            f"invalides={len(synthese['invalides'])}, "
+            f"releves_acceptes={synthese['nb_releves_acceptes']}, "
+            f"doublons_inter_fichiers={synthese['nb_doublons_inter_fichiers']}"
+        )
+        return synthese
+
+    @task.branch
+    def brancher_apres_validation(synthese_validation: dict) -> list[str]:
+        """
+        Branche vers la préparation Silver et/ou la Quarantaine dans la même
+        exécution selon les fichiers valides et invalides détectés.
+        """
+        branches = []
+        if synthese_validation["valides"]:
+            branches.append("preparer_manifeste_silver")
+        if synthese_validation["invalides"]:
+            branches.append("traiter_quarantaine")
+        print(f"[BRANCHING] Branches sélectionnées : {branches}")
+        return branches
+
+    @task
+    def preparer_manifeste_silver(synthese_validation: dict) -> dict:
+        """Génère le manifeste léger des fichiers valides prêts pour la Phase 4 (Silver)."""
+        contrat = charger_contrat_donnees()
+        entrees_manifeste = [
+            {
+                "nom_fichier": item["nom_fichier"],
+                "chemin_bronze": item["chemin_bronze"],
+                "source": item["source"],
+                "sha256": item["sha256"],
+                "nb_releves": item["nb_releves"],
+                "version_contrat": item["version_contrat"],
+                "statut_validation": "valide",
+            }
+            for item in synthese_validation["valides"]
+        ]
+        manifeste = {
+            "version_contrat": contrat["version"],
+            "date_generation": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "nb_fichiers_valides": len(entrees_manifeste),
+            "total_releves": sum(e["nb_releves"] for e in entrees_manifeste),
+            "fichiers": entrees_manifeste,
+        }
+        CHEMIN_MANIFESTE_SILVER.parent.mkdir(parents=True, exist_ok=True)
+        CHEMIN_MANIFESTE_SILVER.write_text(
+            json.dumps(manifeste, indent=2, ensure_ascii=False), encoding="utf-8"
+        )
+        print(
+            f"[SILVER-PREP] Manifeste généré ({manifeste['nb_fichiers_valides']} fichiers, "
+            f"{manifeste['total_releves']} relevés) -> {CHEMIN_MANIFESTE_SILVER}"
+        )
+        return {
+            "chemin_manifeste": "data/staging/manifeste_valides.json",
+            "nb_fichiers_valides": manifeste["nb_fichiers_valides"],
+            "total_releves": manifeste["total_releves"],
+        }
+
+    @task
+    def initialiser_base_sqlite(info_manifeste: dict) -> dict:
+        """Initialise la base SQLite métier et crée les tables bronze_lectures et silver_lectures."""
+        chemin_bd = initialiser_base(CHEMIN_BD_DEFAUT)
+        print(f"[SQLITE] Base initialisée : {chemin_bd}")
+        return info_manifeste
+
+    @task
+    def charger_et_transformer_silver_sqlite(info_manifeste: dict) -> dict:
+        """
+        Lit exclusivement le manifeste du run courant, charge bronze_lectures et
+        silver_lectures dans une transaction SQLite unique et génère releves_silver.csv.
+        """
+        bilan = executer_pipeline_silver(
+            chemin_manifeste=RACINE_PROJET / info_manifeste["chemin_manifeste"],
+            dossier_racine=RACINE_PROJET,
+        )
+        print(
+            f"[SILVER-LOAD] lus={bilan['nb_releves_lus']}, "
+            f"bronze={bilan['nb_releves_charges_bronze_relationnel']}, "
+            f"silver={bilan['nb_releves_charges_silver']}, "
+            f"insertions_silver={bilan['insertions_lot_silver']}, "
+            f"deja_presents={bilan['deja_presents_silver']}"
+        )
+        return bilan
+
+    @task
+    def verifier_silver(bilan_silver: dict) -> dict:
+        """Vérifie la cohérence entre bronze_lectures, silver_lectures et releves_silver.csv."""
+        stats = verifier_contenu_tables(CHEMIN_BD_DEFAUT)
+        assert stats["nb_bronze_lectures"] == stats["nb_silver_lectures"] == bilan_silver["nb_releves_csv_silver"]
+        assert stats["nb_udi_uniques"] == stats["nb_silver_lectures"]
+        assert stats["nb_machines_distinctes"] == 20
+        assert CHEMIN_SILVER_CSV_DEFAUT.is_file()
+        with open(CHEMIN_SILVER_CSV_DEFAUT, "r", encoding="utf-8", newline="") as f_csv:
+            nb_lignes_csv = sum(1 for _ in csv.reader(f_csv)) - 1
+        assert nb_lignes_csv == stats["nb_silver_lectures"]
+        print(
+            f"[SILVER-VERIF] bronze={stats['nb_bronze_lectures']}, "
+            f"silver={stats['nb_silver_lectures']}, csv={nb_lignes_csv}, "
+            f"machines={stats['nb_machines_distinctes']}, pannes={stats['nb_pannes_machine']}"
+        )
+        return stats
+
+    @task
+    def traiter_quarantaine(synthese_validation: dict) -> dict:
+        """Copie les fichiers invalides vers data/quarantine/ avec leurs rapports .erreurs.txt."""
+        resultats_q = []
+        for item in synthese_validation["invalides"]:
+            res_q = mettre_en_quarantaine(item, dossier_racine=RACINE_PROJET)
+            resultats_q.append(res_q)
+            print(
+                f"[QUARANTAINE] {res_q['nom_fichier']} | statut={res_q['statut']} | "
+                f"categorie={res_q['categorie']} | rapport={res_q['chemin_rapport']}"
+            )
+        return {
+            "nb_fichiers_quarantaine": len(resultats_q),
+            "fichiers": resultats_q,
+        }
+
+    @task(trigger_rule=TriggerRule.NONE_FAILED_MIN_ONE_SUCCESS)
+    def bilan_qualite(synthese_validation: dict, **context) -> dict:
+        """Produit et enregistre le bilan global de qualité après convergence des branches."""
+        ti = context["ti"]
+        resume_silver = ti.xcom_pull(task_ids="preparer_manifeste_silver")
+        resume_quarantaine = ti.xcom_pull(task_ids="traiter_quarantaine")
+
+        valides = synthese_validation["valides"]
+        invalides = synthese_validation["invalides"]
+        total_fichiers = len(valides) + len(invalides)
+
+        erreurs_par_categorie: dict[str, int] = {}
+        for item in invalides:
+            cat = item["categorie_principale"]
+            erreurs_par_categorie[cat] = erreurs_par_categorie.get(cat, 0) + 1
+
+        contrat = charger_contrat_donnees()
+        taux_conformite = round((len(valides) / total_fichiers) * 100, 2) if total_fichiers else 0.0
+
+        bilan = {
+            "version_contrat": contrat["version"],
+            "date_bilan": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "nb_fichiers_analyses": total_fichiers,
+            "nb_fichiers_valides": len(valides),
+            "nb_fichiers_invalides": len(invalides),
+            "nb_releves_acceptes": synthese_validation["nb_releves_acceptes"],
+            "nb_udi_uniques": synthese_validation["nb_udi_uniques"],
+            "nb_doublons_detectes": synthese_validation["nb_doublons_inter_fichiers"],
+            "taux_conformite_pct": taux_conformite,
+            "erreurs_par_categorie": erreurs_par_categorie,
+            "fichiers_acceptes": [v["nom_fichier"] for v in valides],
+            "fichiers_quarantaine": [i["nom_fichier"] for i in invalides],
+            "manifeste_silver": resume_silver,
+            "quarantaine": resume_quarantaine,
+        }
+
+        CHEMIN_BILAN_QUALITE.parent.mkdir(parents=True, exist_ok=True)
+        CHEMIN_BILAN_QUALITE.write_text(
+            json.dumps(bilan, indent=2, ensure_ascii=False), encoding="utf-8"
+        )
+        print("Bilan global de qualité :", json.dumps(bilan, indent=2, ensure_ascii=False))
+        return bilan
+
+    @task
+    def fin(bilan_global: dict) -> str:
+        """Confirme la réussite de l'ingestion Bronze, de la validation et du routage."""
         message = (
-            f"Pipeline Bronze terminé : {bilan_bronze['total_archives_brutes']} archives, "
-            f"{bilan_bronze['total_releves_valides']} relevés valides, "
-            f"{bilan_bronze['fichiers_invalides_preserves']} fichiers invalides préservés."
+            f"Pipeline Bronze + Qualité + Silver terminé : "
+            f"{bilan_global['nb_fichiers_valides']}/{bilan_global['nb_fichiers_analyses']} fichiers valides "
+            f"({bilan_global['taux_conformite_pct']} %), "
+            f"{bilan_global['nb_releves_acceptes']} relevés acceptés, "
+            f"{bilan_global['nb_fichiers_invalides']} fichiers en quarantaine."
         )
         print(message)
         return message
 
-    # Graphe de dépendances :
-    # debut -> [deposer_sources_landing -> attendre_fichiers_landing -> archiver_batch_unitaire.expand(), ingestion_api] -> verifier_bronze -> fin
+    # Graphe de dépendances Phase 2 + Phase 3 + Phase 4 :
     t_debut = debut()
     t_depot = deposer_sources_landing()
     t_fichiers = attendre_fichiers_landing()
@@ -267,7 +503,22 @@ def pipeline_projet():
     t_depot >> t_fichiers
 
     t_verif = verifier_bronze(t_archiver_batch, t_api)
-    fin(t_verif)
+    t_liste_bronze = lister_fichiers_bronze_courants(t_archiver_batch, t_api, t_verif)
+    t_validations = valider_fichier_bronze.expand(entree=t_liste_bronze)
+    t_synthese = controler_doublons_et_synthese(t_validations)
+    t_branche = brancher_apres_validation(t_synthese)
+
+    t_silver_prep = preparer_manifeste_silver(t_synthese)
+    t_init_bd = initialiser_base_sqlite(t_silver_prep)
+    t_charge_silver = charger_et_transformer_silver_sqlite(t_init_bd)
+    t_verif_silver = verifier_silver(t_charge_silver)
+
+    t_quarantaine = traiter_quarantaine(t_synthese)
+    t_branche >> [t_silver_prep, t_quarantaine]
+
+    t_bilan = bilan_qualite(t_synthese)
+    [t_verif_silver, t_quarantaine] >> t_bilan
+    fin(t_bilan)
 
 
 pipeline_projet()
