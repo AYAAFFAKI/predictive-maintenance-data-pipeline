@@ -1,0 +1,141 @@
+{
+  "nom_contrat": "contrat_maintenance_industrielle_ai4i2020",
+  "version": "1.0.0",
+  "description": "Contrat de données officiel pour l'ingestion des relevés industriels AI4I 2020 enrichis. Note : 'Type' représente la variante produit (L, M, H) et non un type de machine industrielle. Ce contrat vérifie uniquement la qualité et le schéma des données, sans règles de détection de pannes ou risques industriels.",
+  "schema_strict": true,
+  "politique_validation": "rejet_complet_fichier",
+  "politique_doublons_inter_fichiers": "deterministe_premier_selon_priorite_source_et_chemin",
+  "colonnes": [
+    {
+      "nom": "UDI",
+      "type": "int",
+      "obligatoire": true,
+      "nullable": false,
+      "unique_dans_fichier": true,
+      "min": 1,
+      "description": "Identifiant unique séquentiel du relevé (entier strictement positif, sans borne maximale fixe)."
+    },
+    {
+      "nom": "Product ID",
+      "type": "str",
+      "obligatoire": true,
+      "nullable": false,
+      "regex": "^[LMH][0-9]+$",
+      "description": "Identifiant produit composé de la variante (L, M, H) suivie de chiffres."
+    },
+    {
+      "nom": "Type",
+      "type": "str",
+      "obligatoire": true,
+      "nullable": false,
+      "valeurs_autorisees": ["L", "M", "H"],
+      "description": "Variante du produit (Low, Medium, High), distincte de l'identifiant machine."
+    },
+    {
+      "nom": "Air temperature [K]",
+      "type": "float",
+      "obligatoire": true,
+      "nullable": false,
+      "min": 0.0,
+      "exclusif_min": true,
+      "description": "Température de l'air en Kelvin (nombre fini strictement positif)."
+    },
+    {
+      "nom": "Process temperature [K]",
+      "type": "float",
+      "obligatoire": true,
+      "nullable": false,
+      "min": 0.0,
+      "exclusif_min": true,
+      "description": "Température de procédé en Kelvin (nombre fini strictement positif)."
+    },
+    {
+      "nom": "Rotational speed [rpm]",
+      "type": "int",
+      "obligatoire": true,
+      "nullable": false,
+      "min": 0,
+      "description": "Vitesse de rotation en tours par minute (entier positif ou nul)."
+    },
+    {
+      "nom": "Torque [Nm]",
+      "type": "float",
+      "obligatoire": true,
+      "nullable": false,
+      "min": 0.0,
+      "description": "Couple mécanique en Nm (nombre fini positif ou nul)."
+    },
+    {
+      "nom": "Tool wear [min]",
+      "type": "int",
+      "obligatoire": true,
+      "nullable": false,
+      "min": 0,
+      "description": "Usure de l'outil en minutes (entier positif ou nul)."
+    },
+    {
+      "nom": "Machine failure",
+      "type": "int",
+      "obligatoire": true,
+      "nullable": false,
+      "valeurs_autorisees": [0, 1],
+      "description": "Indicateur binaire de panne machine (0 ou 1)."
+    },
+    {
+      "nom": "TWF",
+      "type": "int",
+      "obligatoire": true,
+      "nullable": false,
+      "valeurs_autorisees": [0, 1],
+      "description": "Indicateur binaire Tool Wear Failure (0 ou 1)."
+    },
+    {
+      "nom": "HDF",
+      "type": "int",
+      "obligatoire": true,
+      "nullable": false,
+      "valeurs_autorisees": [0, 1],
+      "description": "Indicateur binaire Heat Dissipation Failure (0 ou 1)."
+    },
+    {
+      "nom": "PWF",
+      "type": "int",
+      "obligatoire": true,
+      "nullable": false,
+      "valeurs_autorisees": [0, 1],
+      "description": "Indicateur binaire Power Failure (0 ou 1)."
+    },
+    {
+      "nom": "OSF",
+      "type": "int",
+      "obligatoire": true,
+      "nullable": false,
+      "valeurs_autorisees": [0, 1],
+      "description": "Indicateur binaire Overstrain Failure (0 ou 1)."
+    },
+    {
+      "nom": "RNF",
+      "type": "int",
+      "obligatoire": true,
+      "nullable": false,
+      "valeurs_autorisees": [0, 1],
+      "description": "Indicateur binaire Random Failure (0 ou 1)."
+    },
+    {
+      "nom": "machine_id",
+      "type": "str",
+      "obligatoire": true,
+      "nullable": false,
+      "regex": "^M[0-9]{3}$",
+      "description": "Identifiant simulé de la machine industrielle (format M001 à M999)."
+    },
+    {
+      "nom": "date_mesure",
+      "type": "datetime",
+      "obligatoire": true,
+      "nullable": false,
+      "format_datetime": "%Y-%m-%d %H:%M:%S",
+      "description": "Horodatage simulé de la mesure au format YYYY-MM-DD HH:MM:SS."
+    }
+  ]
+}
