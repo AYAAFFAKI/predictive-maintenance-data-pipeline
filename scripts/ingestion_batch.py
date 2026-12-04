@@ -45,6 +45,8 @@ FICHIERS_BATCH_AUTORISES = (
     "valeurs_manquantes.csv",
 )
 
+FICHIERS_SOURCE_IGNORES = ("ai4i2020.csv",)
+
 FORMATS_SUPPORTES = {
     ".csv": "CSV",
     ".txt": "TXT",
@@ -74,19 +76,48 @@ COLONNES_ATTENDUES = (
 # ==============================================================================
 # 2. Fonctions utilitaires et fonctions réutilisables d'ingestion Batch
 # ==============================================================================
+def decouvrir_fichiers_batch_source(
+    dossier_source: Path = DOSSIER_SOURCE_DEFAUT,
+    fichiers_ignores: tuple[str, ...] = FICHIERS_SOURCE_IGNORES,
+) -> list[Path]:
+    """
+    Découvre dynamiquement tous les fichiers Batch supportés (.csv, .txt, .json)
+    dans `dossier_source`, en excluant les fichiers techniques et les bruts historiques
+    explicitement ignorés (comme ai4i2020.csv).
+    """
+    dossier_source = Path(dossier_source)
+    if not dossier_source.is_dir():
+        return []
+    decouverts = []
+    for chemin in sorted(dossier_source.iterdir(), key=lambda p: p.name):
+        if not chemin.is_file():
+            continue
+        if _est_fichier_technique_ou_exclu(chemin):
+            continue
+        if chemin.name in fichiers_ignores:
+            continue
+        if chemin.suffix.lower() not in FORMATS_SUPPORTES:
+            continue
+        decouverts.append(chemin)
+    return decouverts
+
+
 def lister_sources(
     dossier_source: Path = DOSSIER_SOURCE_DEFAUT,
-    fichiers_autorises: tuple[str, ...] = FICHIERS_BATCH_AUTORISES,
+    fichiers_autorises: tuple[str, ...] | None = None,
     retourner_chaines: bool = False,
 ) -> list[Path] | list[str]:
     """
-    Retourne la liste des chemins des fichiers Batch autorisés.
+    Retourne la liste des chemins des fichiers Batch à ingérer.
 
-    L'option `retourner_chaines=True` facilite le passage via XCom pour le
-    Dynamic Task Mapping dans Airflow.
+    Si `fichiers_autorises` est None, découvre dynamiquement les sources Batch
+    présentes dans `dossier_source` sans se limiter aux 9 noms initiaux.
     """
     dossier_source = Path(dossier_source)
-    chemins = [dossier_source / nom for nom in fichiers_autorises]
+    if fichiers_autorises is None:
+        chemins = decouvrir_fichiers_batch_source(dossier_source)
+    else:
+        chemins = [dossier_source / nom for nom in fichiers_autorises]
     if retourner_chaines:
         return [str(chemin) for chemin in chemins]
     return chemins
@@ -645,7 +676,7 @@ def detecter_fichiers_landing(
     dossier_landing: Path = DOSSIER_LANDING_BATCH_DEFAUT,
     dossier_source: Path = DOSSIER_SOURCE_DEFAUT,
     dossier_bronze: Path = DOSSIER_BRONZE_BATCH_DEFAUT,
-    fichiers_autorises: tuple[str, ...] = FICHIERS_BATCH_AUTORISES,
+    fichiers_autorises: tuple[str, ...] | None = None,
     dossier_racine: Path = RACINE_PROJET,
 ) -> dict:
     """
@@ -655,16 +686,24 @@ def detecter_fichiers_landing(
     - Ne considère pas un ancien fichier obsolète (SHA-256 différent de la source
       sans version correspondante) comme un arrivage valide.
     - Distingue les nouveaux arrivages des fichiers déjà archivés en Bronze
-      afin de rester compatible avec une relance idempotente.
+      afin de rester compatible avec une relance idempotente et avec l'arrivée de
+      nouveaux fichiers sources.
     """
     dossier_landing = Path(dossier_landing)
     dossier_source = Path(dossier_source)
     dossier_bronze = Path(dossier_bronze)
 
+    if fichiers_autorises is None:
+        noms_attendus = tuple(
+            p.name for p in decouvrir_fichiers_batch_source(dossier_source)
+        )
+    else:
+        noms_attendus = tuple(fichiers_autorises)
+
     if not dossier_landing.is_dir():
         return {
             "pret": False,
-            "nb_attendus": len(fichiers_autorises),
+            "nb_attendus": len(noms_attendus),
             "nb_trouves": 0,
             "nb_nouveaux": 0,
             "nb_deja_archives": 0,
@@ -675,7 +714,7 @@ def detecter_fichiers_landing(
     nb_nouveaux = 0
     nb_deja_archives = 0
 
-    for nom in fichiers_autorises:
+    for nom in noms_attendus:
         chemin_source = dossier_source / nom
         if not chemin_source.is_file():
             continue
@@ -734,10 +773,10 @@ def detecter_fichiers_landing(
             "nouvel_arrivage": not deja_archive,
         })
 
-    pret = len(entrees_valides) == len(fichiers_autorises)
+    pret = len(noms_attendus) > 0 and len(entrees_valides) == len(noms_attendus)
     return {
         "pret": pret,
-        "nb_attendus": len(fichiers_autorises),
+        "nb_attendus": len(noms_attendus),
         "nb_trouves": len(entrees_valides),
         "nb_nouveaux": nb_nouveaux,
         "nb_deja_archives": nb_deja_archives,

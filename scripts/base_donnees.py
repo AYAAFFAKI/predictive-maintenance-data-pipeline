@@ -229,12 +229,102 @@ def creer_vue_silver_enrichie(connexion: sqlite3.Connection) -> None:
         connexion.execute(sql_vue)
 
 
+def _colonnes_table(connexion: sqlite3.Connection, nom_table: str) -> set[str]:
+    """Retourne l'ensemble des noms de colonnes actuels d'une table SQLite."""
+    return {
+        ligne["name"]
+        for ligne in connexion.execute(f"PRAGMA table_info({nom_table})").fetchall()
+    }
+
+
+def migrer_schema_bloc6(connexion: sqlite3.Connection) -> dict[str, list[str]]:
+    """
+    Migration non destructive du Bloc 6 via ALTER TABLE ADD COLUMN :
+    ajoute `date_mise_a_jour` et `empreinte_contenu` sur `bronze_lectures`,
+    `silver_lectures` et `silver_machines`, ainsi que l'index composite
+    `(date_mesure, udi)` pour le calcul rapide du Watermark.
+    """
+    tables_cibles = ("bronze_lectures", "silver_lectures", "silver_machines")
+    colonnes_bloc6 = (
+        ("date_mise_a_jour", "TEXT"),
+        ("empreinte_contenu", "TEXT"),
+    )
+    ajouts: dict[str, list[str]] = {t: [] for t in tables_cibles}
+
+    with connexion:
+        for table in tables_cibles:
+            existantes = _colonnes_table(connexion, table)
+            for nom_col, definition in colonnes_bloc6:
+                if nom_col not in existantes:
+                    connexion.execute(
+                        f"ALTER TABLE {table} ADD COLUMN {nom_col} {definition}"
+                    )
+                    ajouts[table].append(nom_col)
+        connexion.execute(
+            "CREATE INDEX IF NOT EXISTS idx_silver_date_udi "
+            "ON silver_lectures (date_mesure, udi);"
+        )
+    return ajouts
+
+
+def creer_tables_etat_incremental(connexion: sqlite3.Connection) -> None:
+    """
+    Crée les tables techniques persistantes `etat_pipeline` (Watermark) et
+    `registre_fichiers_charges` (historique des fichiers chargés avec succès).
+    """
+    sql_etat = """
+    CREATE TABLE IF NOT EXISTS etat_pipeline (
+        flux_id TEXT PRIMARY KEY,
+        watermark_date_mesure TEXT NOT NULL,
+        watermark_udi INTEGER NOT NULL CHECK (watermark_udi >= 0),
+        dernier_run_id TEXT,
+        derniere_date_maj_etat TEXT NOT NULL,
+        nb_total_releves INTEGER NOT NULL CHECK (nb_total_releves >= 0),
+        nb_fichiers_valides_cumul INTEGER NOT NULL CHECK (nb_fichiers_valides_cumul >= 0),
+        statut_dernier_traitement TEXT NOT NULL,
+        version_contrat TEXT NOT NULL,
+        version_regles_metier TEXT NOT NULL
+    );
+    """
+
+    sql_registre = """
+    CREATE TABLE IF NOT EXISTS registre_fichiers_charges (
+        id_registre INTEGER PRIMARY KEY AUTOINCREMENT,
+        flux_id TEXT NOT NULL,
+        nom_fichier TEXT NOT NULL,
+        chemin_bronze TEXT NOT NULL,
+        source_donnee TEXT NOT NULL,
+        sha256_fichier TEXT NOT NULL,
+        version_contrat TEXT NOT NULL,
+        nb_releves INTEGER NOT NULL CHECK (nb_releves >= 0),
+        statut_chargement TEXT NOT NULL,
+        date_chargement TEXT NOT NULL,
+        dernier_run_id TEXT,
+        UNIQUE (flux_id, chemin_bronze, sha256_fichier)
+    );
+    """
+
+    sql_idx_registre = """
+    CREATE INDEX IF NOT EXISTS idx_registre_flux_fichier
+    ON registre_fichiers_charges (flux_id, nom_fichier);
+    """
+
+    with connexion:
+        connexion.execute(sql_etat)
+        connexion.execute(sql_registre)
+        connexion.execute(sql_idx_registre)
+
+
 def initialiser_base(chemin_bd: Path | str = CHEMIN_BD_DEFAUT) -> Path:
-    """Initialise la base SQLite et crée les tables requises."""
+    """Initialise la base SQLite et applique les migrations non destructives."""
     chemin_bd = Path(chemin_bd)
     connexion = ouvrir_connexion(chemin_bd)
     try:
         creer_tables(connexion)
+        creer_table_silver_machines(connexion)
+        migrer_schema_silver_anomalies(connexion)
+        migrer_schema_bloc6(connexion)
+        creer_tables_etat_incremental(connexion)
     finally:
         fermer_connexion(connexion)
     return chemin_bd

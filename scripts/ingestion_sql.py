@@ -11,6 +11,7 @@ Ce module :
 """
 
 import csv
+import hashlib
 import json
 import os
 import sqlite3
@@ -22,7 +23,9 @@ try:
     from scripts.base_donnees import (
         CHEMIN_BD_DEFAUT,
         creer_table_silver_machines,
+        creer_tables_etat_incremental,
         fermer_connexion,
+        migrer_schema_bloc6,
         ouvrir_connexion,
     )
     from scripts.generation_referentiel_machines import CHEMIN_REFERENTIEL_DB_DEFAUT
@@ -36,7 +39,9 @@ except ModuleNotFoundError:
     from base_donnees import (
         CHEMIN_BD_DEFAUT,
         creer_table_silver_machines,
+        creer_tables_etat_incremental,
         fermer_connexion,
+        migrer_schema_bloc6,
         ouvrir_connexion,
     )
     from generation_referentiel_machines import CHEMIN_REFERENTIEL_DB_DEFAUT
@@ -292,14 +297,22 @@ def extraire_et_archiver_referentiel_sql(
 # ==============================================================================
 # 3. Chargement dans `silver_machines` de projet.db
 # ==============================================================================
+def _empreinte_machine(donnees_metier: tuple[str, str, str, str, str]) -> str:
+    """Calcule l'empreinte SHA-256 canonique des 5 colonnes métier d'une machine."""
+    charge = json.dumps(list(donnees_metier), ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(charge.encode("utf-8")).hexdigest()
+
+
 def charger_silver_machines_depuis_bronze(
     info_archive_sql: dict,
     chemin_bd: Path | str = CHEMIN_BD_DEFAUT,
     dossier_racine: Path | str = RACINE_PROJET,
+    run_id: str | None = None,
 ) -> dict:
     """
     Charge les machines conformes depuis l'archive Bronze SQL vers `silver_machines`
-    dans `projet.db` avec contrôle de doublons/conflits et transaction atomique.
+    via UPSERT `ON CONFLICT(machine_id) DO UPDATE SET ...`, en conservant
+    `date_chargement` initiale et en enregistrant l'archive dans `registre_fichiers_charges`.
     """
     dossier_racine = Path(dossier_racine)
     chemin_bronze = dossier_racine / info_archive_sql["chemin_bronze"]
@@ -315,27 +328,53 @@ def charger_silver_machines_depuis_bronze(
         assert tuple(lecteur.fieldnames or ()) == COLONNES_REFERENTIEL_ATTENDUES
         lignes_csv = list(lecteur)
 
-    date_chargement = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    horodatage = datetime.now(timezone.utc).isoformat(timespec="seconds")
     connexion = ouvrir_connexion(chemin_bd)
     try:
         creer_table_silver_machines(connexion)
+        migrer_schema_bloc6(connexion)
+        creer_tables_etat_incremental(connexion)
+
         with connexion:
-            existants = {
-                row["machine_id"]: (
+            # Prépare l'ordre historique des archives SQL déjà enregistrées
+            ordre_registre = {
+                row["sha256_fichier"]: row["id_registre"]
+                for row in connexion.execute(
+                    "SELECT sha256_fichier, MAX(id_registre) AS id_registre "
+                    "FROM registre_fichiers_charges "
+                    "WHERE flux_id = 'silver_machines' AND statut_chargement = 'SUCCES' "
+                    "GROUP BY sha256_fichier"
+                ).fetchall()
+            }
+
+            existants_rows = connexion.execute(
+                "SELECT machine_id, nom_machine, atelier, emplacement, date_mise_service, "
+                "sha256_source, empreinte_contenu "
+                "FROM silver_machines"
+            ).fetchall()
+
+            existants = {}
+            for row in existants_rows:
+                donnees_ex = (
                     row["machine_id"],
                     row["nom_machine"],
                     row["atelier"],
                     row["emplacement"],
                     row["date_mise_service"],
                 )
-                for row in connexion.execute(
-                    "SELECT machine_id, nom_machine, atelier, emplacement, date_mise_service "
-                    "FROM silver_machines"
-                ).fetchall()
-            }
+                emp_ex = row["empreinte_contenu"] or _empreinte_machine(donnees_ex)
+                if row["empreinte_contenu"] is None:
+                    connexion.execute(
+                        "UPDATE silver_machines SET empreinte_contenu = ? WHERE machine_id = ?",
+                        (emp_ex, row["machine_id"]),
+                    )
+                existants[row["machine_id"]] = (emp_ex, row["sha256_source"])
 
-            a_inserer = []
+            lots_upsert = []
+            nb_insertions = 0
+            nb_mises_a_jour = 0
             deja_presents = 0
+
             for ligne in lignes_csv:
                 donnees_metier = (
                     ligne["machine_id"].strip(),
@@ -345,25 +384,87 @@ def charger_silver_machines_depuis_bronze(
                     ligne["date_mise_service"].strip(),
                 )
                 mid = donnees_metier[0]
+                emp_nouvelle = _empreinte_machine(donnees_metier)
+
                 if mid in existants:
-                    if existants[mid] != donnees_metier:
+                    emp_ex, sha_ex = existants[mid]
+                    if emp_ex == emp_nouvelle:
+                        deja_presents += 1
+                        continue
+                    # Refus si l'archive entrante est plus ancienne qu'une version déjà chargée
+                    id_in = ordre_registre.get(sha_reel)
+                    id_ex = ordre_registre.get(sha_ex)
+                    if id_in is not None and id_ex is not None and id_in < id_ex:
                         raise ValueError(
-                            f"Conflit détecté dans silver_machines pour machine_id={mid}"
+                            f"Ancienne archive Bronze SQL refusée pour machine_id={mid} "
+                            f"(sha256 {sha_reel[:12]} antérieur à {sha_ex[:12]})."
                         )
-                    deja_presents += 1
+                    nb_mises_a_jour += 1
+                    lots_upsert.append(
+                        donnees_metier + (
+                            "SQL",
+                            info_archive_sql["nom_fichier"],
+                            sha_reel,
+                            horodatage,
+                            horodatage,
+                            emp_nouvelle,
+                        )
+                    )
                 else:
-                    a_inserer.append(
-                        donnees_metier + ("SQL", info_archive_sql["nom_fichier"], sha_reel, date_chargement)
+                    nb_insertions += 1
+                    lots_upsert.append(
+                        donnees_metier + (
+                            "SQL",
+                            info_archive_sql["nom_fichier"],
+                            sha_reel,
+                            horodatage,
+                            None,
+                            emp_nouvelle,
+                        )
                     )
 
-            if a_inserer:
-                connexion.executemany(
-                    "INSERT INTO silver_machines "
-                    "(machine_id, nom_machine, atelier, emplacement, date_mise_service, "
-                    "source_donnee, fichier_source, sha256_source, date_chargement) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    a_inserer,
-                )
+            if lots_upsert:
+                sql_upsert = """
+                INSERT INTO silver_machines (
+                    machine_id, nom_machine, atelier, emplacement, date_mise_service,
+                    source_donnee, fichier_source, sha256_source, date_chargement,
+                    date_mise_a_jour, empreinte_contenu
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(machine_id) DO UPDATE SET
+                    nom_machine = excluded.nom_machine,
+                    atelier = excluded.atelier,
+                    emplacement = excluded.emplacement,
+                    date_mise_service = excluded.date_mise_service,
+                    source_donnee = excluded.source_donnee,
+                    fichier_source = excluded.fichier_source,
+                    sha256_source = excluded.sha256_source,
+                    date_mise_a_jour = excluded.date_mise_a_jour,
+                    empreinte_contenu = excluded.empreinte_contenu
+                WHERE excluded.empreinte_contenu IS NOT silver_machines.empreinte_contenu;
+                """
+                connexion.executemany(sql_upsert, lots_upsert)
+
+            connexion.execute(
+                """
+                INSERT INTO registre_fichiers_charges (
+                    flux_id, nom_fichier, chemin_bronze, source_donnee, sha256_fichier,
+                    version_contrat, nb_releves, statut_chargement, date_chargement, dernier_run_id
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(flux_id, chemin_bronze, sha256_fichier) DO NOTHING;
+                """,
+                (
+                    "silver_machines",
+                    info_archive_sql["nom_fichier"],
+                    info_archive_sql["chemin_bronze"],
+                    "SQL",
+                    sha_reel,
+                    "1.0.0",
+                    len(lignes_csv),
+                    "SUCCES",
+                    horodatage,
+                    run_id or "manuel",
+                ),
+            )
 
         total_machines = connexion.execute("SELECT COUNT(*) FROM silver_machines").fetchone()[0]
     finally:
@@ -371,7 +472,8 @@ def charger_silver_machines_depuis_bronze(
 
     return {
         "total_silver_machines": int(total_machines),
-        "insertions_machines": len(a_inserer),
+        "insertions_machines": nb_insertions,
+        "mises_a_jour_machines": nb_mises_a_jour,
         "deja_presents_machines": deja_presents,
         "sha256_archive_sql": sha_reel,
     }

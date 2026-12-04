@@ -18,15 +18,22 @@ from airflow.task.trigger_rule import TriggerRule
 
 from scripts.base_donnees import (
     CHEMIN_BD_DEFAUT,
-    initialiser_base,
+    fermer_connexion,
+    ouvrir_connexion,
     verifier_contenu_tables,
+)
+from scripts.chargement_incremental import (
+    CHEMIN_BILAN_INCREMENTAL_DEFAUT,
+    calculer_watermark_reel,
+    exporter_silver_et_bilan_incremental,
+    identifier_fichiers_a_charger,
+    lire_ou_initialiser_etat_pipeline,
+    charger_lot_incremental_sqlite,
 )
 from scripts.detection_anomalies import (
     CHEMIN_BILAN_ANOMALIES_DEFAUT,
     CHEMIN_SILVER_ENRICHI_CSV_DEFAUT,
-    appliquer_detection_anomalies_sqlite,
     enrichir_et_verifier_vue_sql,
-    exporter_silver_enrichi_et_bilan,
 )
 from scripts.ingestion_api import ingerer_api
 from scripts.ingestion_batch import (
@@ -42,10 +49,7 @@ from scripts.ingestion_sql import (
     extraire_et_archiver_referentiel_sql,
 )
 from scripts.quarantaine import mettre_en_quarantaine
-from scripts.transformation_silver import (
-    CHEMIN_SILVER_CSV_DEFAUT,
-    executer_pipeline_silver,
-)
+from scripts.transformation_silver import CHEMIN_SILVER_CSV_DEFAUT
 from scripts.validation_donnees import (
     charger_contrat_donnees,
     controler_doublons_inter_fichiers,
@@ -55,7 +59,6 @@ from scripts.validation_donnees import (
 
 RACINE_PROJET = Path(__file__).resolve().parent.parent
 URL_API_DOCKER = "http://mock-api:5000"
-FICHIERS_BATCH_VALIDES = {"releves.csv", "releves.txt", "releves.json"}
 CHEMIN_MANIFESTE_SILVER = RACINE_PROJET / "data" / "staging" / "manifeste_valides.json"
 CHEMIN_BILAN_QUALITE = RACINE_PROJET / "data" / "output" / "bilan_qualite.json"
 
@@ -173,102 +176,58 @@ def pipeline_projet():
     @task
     def verifier_bronze(resultats_batch: list[dict], resume_api: dict) -> dict:
         """
-        Contrôle uniquement les 12 archives référencées (9 instances mappées Batch +
-        3 archives API) : métadonnées, SHA-256, 6 fichiers invalides préservés et
-        10 000 relevés valides (UDI 1 à 10000, 16 colonnes/clés, 0 chevauchement).
+        Contrôle dynamiquement toutes les archives Batch et API du lot courant :
+        présence du fichier brut, métadonnées JSON associées, empreinte SHA-256 et
+        intégrité structurelle des réponses API (sans coder en dur 9 fichiers ou 10 000 UDI).
         """
         archives_batch = list(resultats_batch)
         archives_api = resume_api["archives"]
 
-        assert len(archives_batch) == 9, f"9 archives Batch attendues, trouvé {len(archives_batch)}"
-        assert len(archives_api) == 3, f"3 archives API attendues, trouvé {len(archives_api)}"
+        assert len(archives_batch) >= 1, "Aucune archive Batch reçue."
+        assert len(archives_api) >= 1, "Aucune archive API reçue."
 
         colonnes_attendues = list(COLONNES_ATTENDUES)
-        comptage_sources = {"CSV": 0, "TXT": 0, "JSON": 0, "API": 0}
-        udis_par_source = []
-        nb_invalides_preserves = 0
+        nb_releves_api = 0
+        udis_api = set()
 
-        # 1) Vérification des 9 archives Batch issues du Dynamic Task Mapping
         for item in archives_batch:
             chemin_brz = RACINE_PROJET / item["chemin_bronze"]
             chemin_meta = RACINE_PROJET / item["chemin_metadonnees"]
             assert chemin_brz.is_file(), f"Archive Batch introuvable : {chemin_brz}"
             assert chemin_meta.is_file(), f"Métadonnées Batch introuvables : {chemin_meta}"
-            assert calculer_sha256(chemin_brz) == item["empreinte_sha256"]
+            sha_reel = calculer_sha256(chemin_brz)
+            assert sha_reel == item["empreinte_sha256"]
+            meta = json.loads(chemin_meta.read_text(encoding="utf-8"))
+            assert meta["empreinte_sha256"] == sha_reel
+            assert meta["nom_fichier"] == item["nom_fichier"]
 
-            nom = item["nom_fichier"]
-            if nom not in FICHIERS_BATCH_VALIDES:
-                # Les 6 fichiers invalides ne sont pas parsés à ce stade
-                nb_invalides_preserves += 1
-                continue
-
-            if item["format"] == "CSV":
-                with open(chemin_brz, "r", encoding="utf-8", newline="") as f:
-                    lecteur = csv.DictReader(f, delimiter=",")
-                    assert list(lecteur.fieldnames or []) == colonnes_attendues
-                    udis = {int(row["UDI"]) for row in lecteur}
-                assert len(udis) == 4000
-                comptage_sources["CSV"] = len(udis)
-                udis_par_source.append(udis)
-            elif item["format"] == "TXT":
-                with open(chemin_brz, "r", encoding="utf-8", newline="") as f:
-                    lecteur = csv.DictReader(f, delimiter="|")
-                    assert list(lecteur.fieldnames or []) == colonnes_attendues
-                    udis = {int(row["UDI"]) for row in lecteur}
-                assert len(udis) == 2000
-                comptage_sources["TXT"] = len(udis)
-                udis_par_source.append(udis)
-            elif item["format"] == "JSON":
-                with open(chemin_brz, "r", encoding="utf-8") as f:
-                    objets = json.load(f)
-                assert isinstance(objets, list) and len(objets) == 2000
-                for idx, obj in enumerate(objets):
-                    assert list(obj.keys()) == colonnes_attendues, f"Clés JSON invalides à {idx}"
-                udis = {int(obj["UDI"]) for obj in objets}
-                assert len(udis) == 2000
-                comptage_sources["JSON"] = len(udis)
-                udis_par_source.append(udis)
-
-        # 2) Vérification des 3 archives API référencées
         for item in archives_api:
             chemin_brz = RACINE_PROJET / item["chemin_bronze"]
             chemin_meta = RACINE_PROJET / item["chemin_metadonnees"]
             assert chemin_brz.is_file(), f"Archive API introuvable : {chemin_brz}"
             assert chemin_meta.is_file(), f"Métadonnées API introuvables : {chemin_meta}"
-            assert calculer_sha256(chemin_brz) == item["empreinte_sha256"]
+            sha_reel = calculer_sha256(chemin_brz)
+            assert sha_reel == item["empreinte_sha256"]
+            meta = json.loads(chemin_meta.read_text(encoding="utf-8"))
+            assert meta["empreinte_sha256"] == sha_reel
 
             with open(chemin_brz, "r", encoding="utf-8") as f:
                 objets = json.load(f)
             assert isinstance(objets, list)
             for idx, obj in enumerate(objets):
                 assert list(obj.keys()) == colonnes_attendues, f"Clés API invalides à {idx}"
-            udis = {int(obj["UDI"]) for obj in objets}
-            assert len(udis) == len(objets)
-            comptage_sources["API"] += len(udis)
-            udis_par_source.append(udis)
+                udis_api.add(int(obj["UDI"]))
+            nb_releves_api += len(objets)
 
-        # 3) Vérification globale des 10 000 relevés valides (UDI 1..10000 sans chevauchement)
-        total_valides = sum(comptage_sources.values())
-        udis_tous = set().union(*udis_par_source)
-        assert nb_invalides_preserves == 6, f"6 fichiers invalides attendus, trouvé {nb_invalides_preserves}"
-        assert total_valides == 10000, f"10 000 relevés attendus, trouvé {total_valides}"
-        assert len(udis_tous) == 10000, f"Chevauchement détecté : {len(udis_tous)} UDI uniques"
-        assert udis_tous == set(range(1, 10001)), "Les UDI ne couvrent pas exactement 1 à 10000"
+        assert len(udis_api) == nb_releves_api, "Doublon UDI détecté dans les archives API."
 
         bilan = {
             "archives_batch": len(archives_batch),
             "archives_api": len(archives_api),
             "total_archives_brutes": len(archives_batch) + len(archives_api),
             "metadonnees_bronze": len(archives_batch) + len(archives_api),
-            "releves_csv": comptage_sources["CSV"],
-            "releves_txt": comptage_sources["TXT"],
-            "releves_json_batch": comptage_sources["JSON"],
-            "releves_api": comptage_sources["API"],
-            "total_releves_valides": total_valides,
-            "udi_uniques": len(udis_tous),
-            "chevauchements": 0,
+            "releves_api": nb_releves_api,
             "colonnes_ou_cles": len(colonnes_attendues),
-            "fichiers_invalides_preserves": nb_invalides_preserves,
         }
         print("Bilan global Bronze validé :", json.dumps(bilan, indent=2))
         return bilan
@@ -279,8 +238,8 @@ def pipeline_projet():
         resume_api: dict,
         bilan_bronze: dict,
     ) -> list[dict]:
-        """Identifie les 12 fichiers Bronze issus du traitement courant."""
-        assert bilan_bronze["total_archives_brutes"] == 12
+        """Identifie dynamiquement l'ensemble des fichiers Bronze du traitement courant."""
+        assert bilan_bronze["total_archives_brutes"] >= 1
         fichiers = []
         for item in list(resultats_batch):
             fichiers.append({
@@ -388,51 +347,73 @@ def pipeline_projet():
         }
 
     @task
-    def initialiser_base_sqlite(info_manifeste: dict) -> dict:
-        """Initialise la base SQLite métier et crée les tables bronze_lectures et silver_lectures."""
-        chemin_bd = initialiser_base(CHEMIN_BD_DEFAUT)
-        print(f"[SQLITE] Base initialisée : {chemin_bd}")
-        return info_manifeste
+    def lire_etat_pipeline(info_manifeste: dict, **context) -> dict:
+        """
+        Initialise le schéma Bloc 6 (non destructif) et lit ou initialise l'état
+        persistant (`etat_pipeline`, `registre_fichiers_charges`) depuis SQLite.
+        """
+        etat = lire_ou_initialiser_etat_pipeline(
+            chemin_bd=CHEMIN_BD_DEFAUT,
+            chemin_manifeste=RACINE_PROJET / info_manifeste["chemin_manifeste"],
+            dossier_racine=RACINE_PROJET,
+            run_id=context.get("run_id"),
+        )
+        print(
+            f"[ETAT] init={etat['etat_initialise_sur_cet_appel']}, "
+            f"watermark=({etat['watermark_date_mesure']}, udi={etat['watermark_udi']}), "
+            f"total_sqlite={etat['nb_total_releves']}"
+        )
+        return {
+            "chemin_manifeste": info_manifeste["chemin_manifeste"],
+            "watermark_date_mesure": etat["watermark_date_mesure"],
+            "watermark_udi": etat["watermark_udi"],
+            "nb_total_releves": etat["nb_total_releves"],
+        }
 
     @task
-    def charger_et_transformer_silver_sqlite(info_manifeste: dict) -> dict:
+    def identifier_donnees_nouvelles(info_etat: dict) -> dict:
         """
-        Lit exclusivement le manifeste du run courant, charge bronze_lectures et
-        silver_lectures dans une transaction SQLite unique et génère releves_silver.csv.
+        Compare exclusivement le manifeste du run courant avec `registre_fichiers_charges`
+        pour distinguer les fichiers nouveaux, modifiés et déjà chargés.
         """
-        bilan = executer_pipeline_silver(
-            chemin_manifeste=RACINE_PROJET / info_manifeste["chemin_manifeste"],
+        plan = identifier_fichiers_a_charger(
+            chemin_manifeste=RACINE_PROJET / info_etat["chemin_manifeste"],
+            chemin_bd=CHEMIN_BD_DEFAUT,
             dossier_racine=RACINE_PROJET,
         )
         print(
-            f"[SILVER-LOAD] lus={bilan['nb_releves_lus']}, "
-            f"bronze={bilan['nb_releves_charges_bronze_relationnel']}, "
-            f"silver={bilan['nb_releves_charges_silver']}, "
-            f"insertions_silver={bilan['insertions_lot_silver']}, "
-            f"deja_presents={bilan['deja_presents_silver']}"
+            f"[INCREMENTAL-IDENT] examines={plan['nb_fichiers_examines']}, "
+            f"nouveaux={plan['nb_fichiers_nouveaux']}, "
+            f"modifies={plan['nb_fichiers_modifies']}, "
+            f"deja_charges={plan['nb_fichiers_deja_charges']}"
         )
-        return bilan
+        return plan
 
     @task
-    def verifier_silver(bilan_silver: dict) -> dict:
-        """Vérifie la cohérence entre bronze_lectures, silver_lectures et releves_silver.csv."""
-        stats = verifier_contenu_tables(CHEMIN_BD_DEFAUT)
-        assert stats["nb_bronze_lectures"] == stats["nb_silver_lectures"] == bilan_silver["nb_releves_csv_silver"]
-        assert stats["nb_udi_uniques"] == stats["nb_silver_lectures"]
-        assert stats["nb_machines_distinctes"] == 20
-        assert CHEMIN_SILVER_CSV_DEFAUT.is_file()
-        with open(CHEMIN_SILVER_CSV_DEFAUT, "r", encoding="utf-8", newline="") as f_csv:
-            nb_lignes_csv = sum(1 for _ in csv.reader(f_csv)) - 1
-        assert nb_lignes_csv == stats["nb_silver_lectures"]
+    def charger_incremental_sqlite(plan_chargement: dict, **context) -> dict:
+        """
+        Charge le lot incrémental dans une transaction SQLite unique :
+        UPSERT ON CONFLICT(udi), calcul ciblé des risques, mise à jour du registre
+        et progression monotone du Watermark `(date_mesure, udi)`.
+        """
+        resume = charger_lot_incremental_sqlite(
+            plan_chargement=plan_chargement,
+            chemin_bd=CHEMIN_BD_DEFAUT,
+            dossier_racine=RACINE_PROJET,
+            run_id=context.get("run_id"),
+        )
         print(
-            f"[SILVER-VERIF] bronze={stats['nb_bronze_lectures']}, "
-            f"silver={stats['nb_silver_lectures']}, csv={nb_lignes_csv}, "
-            f"machines={stats['nb_machines_distinctes']}, pannes={stats['nb_pannes_machine']}"
+            f"[INCREMENTAL-LOAD] statut={resume['statut_traitement']}, "
+            f"lus={resume['nb_releves_lus']}, inseres={resume['nb_releves_inseres']}, "
+            f"maj={resume['nb_releves_mis_a_jour']}, "
+            f"ignores={resume['nb_releves_identiques_ignores']}, "
+            f"tardives={resume['nb_releves_arrives_en_retard']}, "
+            f"watermark_apres={resume['watermark_apres']}"
         )
-        return stats
+        return resume
 
     @task
-    def extraire_referentiel_sql(_verif_silver: dict) -> dict:
+    def extraire_referentiel_sql(_resume_inc: dict) -> dict:
         """Extrait le référentiel des machines (SQL) et l'archive en Landing + Bronze."""
         info = extraire_et_archiver_referentiel_sql()
         print(
@@ -442,27 +423,21 @@ def pipeline_projet():
         return info
 
     @task
-    def charger_referentiel_machines(info_archive_sql: dict) -> dict:
-        """Charge le référentiel SQL archivé en Bronze dans la table silver_machines."""
-        res = charger_silver_machines_depuis_bronze(info_archive_sql)
+    def charger_referentiel_machines(info_archive_sql: dict, **context) -> dict:
+        """Charge le référentiel SQL en Bronze dans `silver_machines` via UPSERT."""
+        res = charger_silver_machines_depuis_bronze(
+            info_archive_sql,
+            run_id=context.get("run_id"),
+        )
         print(
             f"[SQL-CHARGE] total={res['total_silver_machines']}, "
-            f"insertions={res['insertions_machines']}, deja_presents={res['deja_presents_machines']}"
+            f"insertions={res['insertions_machines']}, "
+            f"maj={res['mises_a_jour_machines']}, deja_presents={res['deja_presents_machines']}"
         )
         return res
 
     @task
-    def calculer_risques_industriels(_charge_ref: dict) -> dict:
-        """Migre silver_lectures (ALTER TABLE) et calcule variables métier + risques."""
-        res = appliquer_detection_anomalies_sqlite()
-        print(
-            f"[ANOMALIES] releves={res['nb_releves_evalues']}, "
-            f"colonnes_ajoutees={len(res['colonnes_ajoutees'])}, version={res['version_regles']}"
-        )
-        return res
-
-    @task
-    def enrichir_lectures_sql(_risques: dict) -> dict:
+    def enrichir_lectures_sql(_charge_ref: dict) -> dict:
         """Crée/met à jour la vue SQL v_silver_lectures_enrichies et vérifie la couverture."""
         res = enrichir_et_verifier_vue_sql(lever_si_machine_absente=True)
         print(
@@ -473,40 +448,81 @@ def pipeline_projet():
         return res
 
     @task
-    def exporter_silver_enrichi(_enrichissement: dict) -> dict:
-        """Exporte releves_silver_enrichis.csv et génère bilan_anomalies.json."""
-        bilan = exporter_silver_enrichi_et_bilan()
+    def exporter_silver_et_anomalies(_enrichissement: dict, **context) -> dict:
+        """
+        Régénère de manière atomique et complète les exports Silver/Anomalies si
+        nécessaire (y compris après un échec d'export antérieur) et écrit `bilan_incremental.json`.
+        """
+        ti = context["ti"]
+        resume_inc = ti.xcom_pull(task_ids="charger_incremental_sqlite")
+        res_machines = ti.xcom_pull(task_ids="charger_referentiel_machines") or {}
+        modifs_machines = int(res_machines.get("insertions_machines", 0)) + int(
+            res_machines.get("mises_a_jour_machines", 0)
+        )
+        bilan = exporter_silver_et_bilan_incremental(
+            resume_chargement=resume_inc,
+            chemin_bd=CHEMIN_BD_DEFAUT,
+            dossier_racine=RACINE_PROJET,
+            modifications_machines=modifs_machines,
+        )
         print(
-            f"[EXPORT-ENRICHI] releves={bilan['nb_releves_analyses']}, "
-            f"avec_risque={bilan['nb_releves_avec_risque']}, "
-            f"sans_risque={bilan['nb_releves_sans_risque']}"
+            f"[EXPORT-INC] statut={bilan['statut_traitement']}, "
+            f"total_silver={bilan['totaux_base_sqlite']['nb_silver_lectures']}, "
+            f"regeneres={bilan['exports_regeneres']}"
         )
         return bilan
 
     @task
-    def verifier_enrichissement(bilan_anomalies: dict) -> dict:
-        """Vérifie l'intégrité des tables Silver, du référentiel, du CSV enrichi et du bilan."""
+    def verifier_etat_incremental(bilan_incremental: dict) -> dict:
+        """
+        Vérifie la cohérence complète entre SQLite (`bronze_lectures`, `silver_lectures`,
+        `silver_machines`, `v_silver_lectures_enrichies`, `etat_pipeline`,
+        `registre_fichiers_charges`), les CSV complets et `bilan_incremental.json`.
+        """
         stats = verifier_contenu_tables(CHEMIN_BD_DEFAUT)
-        assert bilan_anomalies["nb_releves_analyses"] == stats["nb_silver_lectures"]
+        totaux = bilan_incremental["totaux_base_sqlite"]
+        assert stats["nb_bronze_lectures"] == stats["nb_silver_lectures"]
         assert stats["nb_udi_uniques"] == stats["nb_silver_lectures"]
-        assert bilan_anomalies["nb_machines_referencees"] == 20
-        assert bilan_anomalies["nb_machines_sans_correspondance"] == 0
-        assert CHEMIN_SILVER_CSV_DEFAUT.is_file()
-        assert CHEMIN_SILVER_ENRICHI_CSV_DEFAUT.is_file()
-        assert CHEMIN_BILAN_ANOMALIES_DEFAUT.is_file()
-        with open(CHEMIN_SILVER_ENRICHI_CSV_DEFAUT, "r", encoding="utf-8", newline="") as f_csv:
-            nb_lignes_enrichi = sum(1 for _ in csv.reader(f_csv)) - 1
-        assert nb_lignes_enrichi == stats["nb_silver_lectures"]
+        assert stats["nb_silver_lectures"] == totaux["nb_silver_lectures"] >= 1
+        assert totaux["nb_v_silver_enrichies"] == stats["nb_silver_lectures"]
+        assert totaux["nb_silver_machines"] >= 20
+
+        connexion = ouvrir_connexion(CHEMIN_BD_DEFAUT)
+        try:
+            wm_reel = calculer_watermark_reel(connexion)
+            etat = connexion.execute(
+                "SELECT watermark_date_mesure, watermark_udi, nb_total_releves "
+                "FROM etat_pipeline WHERE flux_id = 'silver_lectures'"
+            ).fetchone()
+            assert etat is not None
+            assert (etat["watermark_date_mesure"], int(etat["watermark_udi"])) == wm_reel
+            assert int(etat["nb_total_releves"]) == stats["nb_silver_lectures"]
+            assert bilan_incremental["watermark_apres"]["date_mesure"] == wm_reel[0]
+            assert int(bilan_incremental["watermark_apres"]["udi"]) == wm_reel[1]
+        finally:
+            fermer_connexion(connexion)
+
+        for chemin_requis in (
+            CHEMIN_SILVER_CSV_DEFAUT,
+            CHEMIN_SILVER_ENRICHI_CSV_DEFAUT,
+            CHEMIN_BILAN_ANOMALIES_DEFAUT,
+            CHEMIN_BILAN_INCREMENTAL_DEFAUT,
+        ):
+            assert chemin_requis.is_file(), f"Export manquant : {chemin_requis}"
+
+        with open(CHEMIN_SILVER_CSV_DEFAUT, "r", encoding="utf-8", newline="") as f_csv:
+            assert sum(1 for _ in csv.reader(f_csv)) - 1 == stats["nb_silver_lectures"]
+        with open(CHEMIN_SILVER_ENRICHI_CSV_DEFAUT, "r", encoding="utf-8", newline="") as f_enr:
+            assert sum(1 for _ in csv.reader(f_enr)) - 1 == stats["nb_silver_lectures"]
+
         print(
-            f"[SILVER-ENRICHI-VERIF] releves={nb_lignes_enrichi}, "
-            f"machines_ref={bilan_anomalies['nb_machines_referencees']}, "
-            f"avec_risque={bilan_anomalies['nb_releves_avec_risque']}, "
-            f"pannes_hist={bilan_anomalies['nb_observations_panne_machine']}"
+            f"[INCREMENTAL-VERIF] silver={stats['nb_silver_lectures']}, "
+            f"machines={totaux['nb_silver_machines']}, watermark={wm_reel}"
         )
         return {
-            "nb_releves_enrichis": nb_lignes_enrichi,
-            "nb_machines_referencees": bilan_anomalies["nb_machines_referencees"],
-            "nb_releves_avec_risque": bilan_anomalies["nb_releves_avec_risque"],
+            "nb_silver_lectures": stats["nb_silver_lectures"],
+            "watermark_date_mesure": wm_reel[0],
+            "watermark_udi": wm_reel[1],
         }
 
     @task
@@ -598,22 +614,21 @@ def pipeline_projet():
     t_branche = brancher_apres_validation(t_synthese)
 
     t_silver_prep = preparer_manifeste_silver(t_synthese)
-    t_init_bd = initialiser_base_sqlite(t_silver_prep)
-    t_charge_silver = charger_et_transformer_silver_sqlite(t_init_bd)
-    t_verif_silver = verifier_silver(t_charge_silver)
+    t_etat = lire_etat_pipeline(t_silver_prep)
+    t_ident = identifier_donnees_nouvelles(t_etat)
+    t_charge_inc = charger_incremental_sqlite(t_ident)
 
-    t_extract_sql = extraire_referentiel_sql(t_verif_silver)
+    t_extract_sql = extraire_referentiel_sql(t_charge_inc)
     t_charge_ref = charger_referentiel_machines(t_extract_sql)
-    t_calc_risques = calculer_risques_industriels(t_charge_ref)
-    t_enrichir_sql = enrichir_lectures_sql(t_calc_risques)
-    t_export_enrichi = exporter_silver_enrichi(t_enrichir_sql)
-    t_verif_enrichissement = verifier_enrichissement(t_export_enrichi)
+    t_enrichir_sql = enrichir_lectures_sql(t_charge_ref)
+    t_export_inc = exporter_silver_et_anomalies(t_enrichir_sql)
+    t_verif_inc = verifier_etat_incremental(t_export_inc)
 
     t_quarantaine = traiter_quarantaine(t_synthese)
     t_branche >> [t_silver_prep, t_quarantaine]
 
     t_bilan = bilan_qualite(t_synthese)
-    [t_verif_enrichissement, t_quarantaine] >> t_bilan
+    [t_verif_inc, t_quarantaine] >> t_bilan
     fin(t_bilan)
 
 
