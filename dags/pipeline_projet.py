@@ -21,6 +21,13 @@ from scripts.base_donnees import (
     initialiser_base,
     verifier_contenu_tables,
 )
+from scripts.detection_anomalies import (
+    CHEMIN_BILAN_ANOMALIES_DEFAUT,
+    CHEMIN_SILVER_ENRICHI_CSV_DEFAUT,
+    appliquer_detection_anomalies_sqlite,
+    enrichir_et_verifier_vue_sql,
+    exporter_silver_enrichi_et_bilan,
+)
 from scripts.ingestion_api import ingerer_api
 from scripts.ingestion_batch import (
     COLONNES_ATTENDUES,
@@ -29,6 +36,10 @@ from scripts.ingestion_batch import (
     deposer_landing,
     detecter_fichiers_landing,
     lister_sources,
+)
+from scripts.ingestion_sql import (
+    charger_silver_machines_depuis_bronze,
+    extraire_et_archiver_referentiel_sql,
 )
 from scripts.quarantaine import mettre_en_quarantaine
 from scripts.transformation_silver import (
@@ -421,6 +432,84 @@ def pipeline_projet():
         return stats
 
     @task
+    def extraire_referentiel_sql(_verif_silver: dict) -> dict:
+        """Extrait le référentiel des machines (SQL) et l'archive en Landing + Bronze."""
+        info = extraire_et_archiver_referentiel_sql()
+        print(
+            f"[SQL-ARCHIVE] statut={info['statut_archive']}, "
+            f"machines={info['nb_machines']}, sha256={info['empreinte_sha256'][:12]}..."
+        )
+        return info
+
+    @task
+    def charger_referentiel_machines(info_archive_sql: dict) -> dict:
+        """Charge le référentiel SQL archivé en Bronze dans la table silver_machines."""
+        res = charger_silver_machines_depuis_bronze(info_archive_sql)
+        print(
+            f"[SQL-CHARGE] total={res['total_silver_machines']}, "
+            f"insertions={res['insertions_machines']}, deja_presents={res['deja_presents_machines']}"
+        )
+        return res
+
+    @task
+    def calculer_risques_industriels(_charge_ref: dict) -> dict:
+        """Migre silver_lectures (ALTER TABLE) et calcule variables métier + risques."""
+        res = appliquer_detection_anomalies_sqlite()
+        print(
+            f"[ANOMALIES] releves={res['nb_releves_evalues']}, "
+            f"colonnes_ajoutees={len(res['colonnes_ajoutees'])}, version={res['version_regles']}"
+        )
+        return res
+
+    @task
+    def enrichir_lectures_sql(_risques: dict) -> dict:
+        """Crée/met à jour la vue SQL v_silver_lectures_enrichies et vérifie la couverture."""
+        res = enrichir_et_verifier_vue_sql(lever_si_machine_absente=True)
+        print(
+            f"[ENRICHISSEMENT] vue={res['nb_releves_vue']}, "
+            f"machines_ref={res['nb_machines_referencees']}, "
+            f"absentes={res['nb_machines_sans_correspondance']}"
+        )
+        return res
+
+    @task
+    def exporter_silver_enrichi(_enrichissement: dict) -> dict:
+        """Exporte releves_silver_enrichis.csv et génère bilan_anomalies.json."""
+        bilan = exporter_silver_enrichi_et_bilan()
+        print(
+            f"[EXPORT-ENRICHI] releves={bilan['nb_releves_analyses']}, "
+            f"avec_risque={bilan['nb_releves_avec_risque']}, "
+            f"sans_risque={bilan['nb_releves_sans_risque']}"
+        )
+        return bilan
+
+    @task
+    def verifier_enrichissement(bilan_anomalies: dict) -> dict:
+        """Vérifie l'intégrité des tables Silver, du référentiel, du CSV enrichi et du bilan."""
+        stats = verifier_contenu_tables(CHEMIN_BD_DEFAUT)
+        assert bilan_anomalies["nb_releves_analyses"] == stats["nb_silver_lectures"]
+        assert stats["nb_udi_uniques"] == stats["nb_silver_lectures"]
+        assert bilan_anomalies["nb_machines_referencees"] == 20
+        assert bilan_anomalies["nb_machines_sans_correspondance"] == 0
+        assert CHEMIN_SILVER_CSV_DEFAUT.is_file()
+        assert CHEMIN_SILVER_ENRICHI_CSV_DEFAUT.is_file()
+        assert CHEMIN_BILAN_ANOMALIES_DEFAUT.is_file()
+        with open(CHEMIN_SILVER_ENRICHI_CSV_DEFAUT, "r", encoding="utf-8", newline="") as f_csv:
+            nb_lignes_enrichi = sum(1 for _ in csv.reader(f_csv)) - 1
+        assert nb_lignes_enrichi == stats["nb_silver_lectures"]
+        print(
+            f"[SILVER-ENRICHI-VERIF] releves={nb_lignes_enrichi}, "
+            f"machines_ref={bilan_anomalies['nb_machines_referencees']}, "
+            f"avec_risque={bilan_anomalies['nb_releves_avec_risque']}, "
+            f"pannes_hist={bilan_anomalies['nb_observations_panne_machine']}"
+        )
+        return {
+            "nb_releves_enrichis": nb_lignes_enrichi,
+            "nb_machines_referencees": bilan_anomalies["nb_machines_referencees"],
+            "nb_releves_avec_risque": bilan_anomalies["nb_releves_avec_risque"],
+        }
+
+    @task
     def traiter_quarantaine(synthese_validation: dict) -> dict:
         """Copie les fichiers invalides vers data/quarantine/ avec leurs rapports .erreurs.txt."""
         resultats_q = []
@@ -513,11 +602,18 @@ def pipeline_projet():
     t_charge_silver = charger_et_transformer_silver_sqlite(t_init_bd)
     t_verif_silver = verifier_silver(t_charge_silver)
 
+    t_extract_sql = extraire_referentiel_sql(t_verif_silver)
+    t_charge_ref = charger_referentiel_machines(t_extract_sql)
+    t_calc_risques = calculer_risques_industriels(t_charge_ref)
+    t_enrichir_sql = enrichir_lectures_sql(t_calc_risques)
+    t_export_enrichi = exporter_silver_enrichi(t_enrichir_sql)
+    t_verif_enrichissement = verifier_enrichissement(t_export_enrichi)
+
     t_quarantaine = traiter_quarantaine(t_synthese)
     t_branche >> [t_silver_prep, t_quarantaine]
 
     t_bilan = bilan_qualite(t_synthese)
-    [t_verif_silver, t_quarantaine] >> t_bilan
+    [t_verif_enrichissement, t_quarantaine] >> t_bilan
     fin(t_bilan)
 
 

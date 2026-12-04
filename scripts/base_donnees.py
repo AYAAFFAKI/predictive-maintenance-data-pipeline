@@ -116,6 +116,119 @@ def creer_tables(connexion: sqlite3.Connection) -> None:
         connexion.execute(sql_index_date)
 
 
+def creer_table_silver_machines(connexion: sqlite3.Connection) -> None:
+    """Crée la table `silver_machines` (clé primaire `machine_id`) si absente."""
+    sql_machines = """
+    CREATE TABLE IF NOT EXISTS silver_machines (
+        machine_id TEXT PRIMARY KEY,
+        nom_machine TEXT NOT NULL,
+        atelier TEXT NOT NULL,
+        emplacement TEXT NOT NULL,
+        date_mise_service TEXT NOT NULL,
+        source_donnee TEXT NOT NULL,
+        fichier_source TEXT NOT NULL,
+        sha256_source TEXT NOT NULL,
+        date_chargement TEXT NOT NULL
+    );
+    """
+    with connexion:
+        connexion.execute(sql_machines)
+
+
+def migrer_schema_silver_anomalies(connexion: sqlite3.Connection) -> list[str]:
+    """
+    Migration non destructive de `silver_lectures` via ALTER TABLE ADD COLUMN
+    pour ajouter les variables métier et indicateurs de risque sans perdre les
+    données ou dates de chargement existantes.
+    """
+    colonnes_existantes = {
+        ligne["name"]
+        for ligne in connexion.execute("PRAGMA table_info(silver_lectures)").fetchall()
+    }
+
+    nouvelles_colonnes = [
+        ("ecart_temperature_k", "REAL"),
+        ("puissance_w", "REAL"),
+        ("charge_usure", "REAL"),
+        ("risque_thermique", "INTEGER CHECK (risque_thermique IN (0, 1))"),
+        ("risque_puissance", "INTEGER CHECK (risque_puissance IN (0, 1))"),
+        ("risque_surcharge", "INTEGER CHECK (risque_surcharge IN (0, 1))"),
+        ("risque_usure", "INTEGER CHECK (risque_usure IN (0, 1))"),
+        ("nombre_risques", "INTEGER CHECK (nombre_risques >= 0)"),
+        ("risque_global", "INTEGER CHECK (risque_global IN (0, 1))"),
+        ("statut_sante", "TEXT CHECK (statut_sante IN ('NORMAL', 'A_SURVEILLER'))"),
+        ("motifs_risque", "TEXT"),
+        ("version_regles", "TEXT"),
+    ]
+
+    ajoutees = []
+    with connexion:
+        for nom_col, definition in nouvelles_colonnes:
+            if nom_col not in colonnes_existantes:
+                connexion.execute(
+                    f"ALTER TABLE silver_lectures ADD COLUMN {nom_col} {definition}"
+                )
+                ajoutees.append(nom_col)
+    return ajoutees
+
+
+def creer_vue_silver_enrichie(connexion: sqlite3.Connection) -> None:
+    """
+    Crée (ou met à jour la définition de) la vue SQL `v_silver_lectures_enrichies`
+    par LEFT JOIN sur `machine_id` entre `silver_lectures` et `silver_machines`.
+    """
+    creer_table_silver_machines(connexion)
+    migrer_schema_silver_anomalies(connexion)
+
+    sql_vue = """
+    CREATE VIEW IF NOT EXISTS v_silver_lectures_enrichies AS
+    SELECT
+        l.udi,
+        l.product_id,
+        l.type_produit,
+        l.temperature_air_k,
+        l.temperature_process_k,
+        l.vitesse_rotation_rpm,
+        l.couple_nm,
+        l.usure_outil_min,
+        l.panne_machine,
+        l.twf,
+        l.hdf,
+        l.pwf,
+        l.osf,
+        l.rnf,
+        l.machine_id,
+        l.date_mesure,
+        l.source_donnee,
+        l.fichier_source,
+        l.sha256_source,
+        l.date_chargement,
+        l.version_contrat,
+        l.ecart_temperature_k,
+        l.puissance_w,
+        l.charge_usure,
+        l.risque_thermique,
+        l.risque_puissance,
+        l.risque_surcharge,
+        l.risque_usure,
+        l.nombre_risques,
+        l.risque_global,
+        l.statut_sante,
+        l.motifs_risque,
+        l.version_regles,
+        m.nom_machine,
+        m.atelier,
+        m.emplacement,
+        m.date_mise_service,
+        CASE WHEN m.machine_id IS NOT NULL THEN 1 ELSE 0 END AS machine_referencee
+    FROM silver_lectures AS l
+    LEFT JOIN silver_machines AS m
+        ON l.machine_id = m.machine_id;
+    """
+    with connexion:
+        connexion.execute(sql_vue)
+
+
 def initialiser_base(chemin_bd: Path | str = CHEMIN_BD_DEFAUT) -> Path:
     """Initialise la base SQLite et crée les tables requises."""
     chemin_bd = Path(chemin_bd)
