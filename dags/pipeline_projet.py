@@ -16,6 +16,11 @@ from pathlib import Path
 from airflow.sdk import PokeReturnValue, dag, task
 from airflow.task.trigger_rule import TriggerRule
 
+from scripts.base_donnees import (
+    CHEMIN_BD_DEFAUT,
+    initialiser_base,
+    verifier_contenu_tables,
+)
 from scripts.ingestion_api import ingerer_api
 from scripts.ingestion_batch import (
     COLONNES_ATTENDUES,
@@ -26,6 +31,10 @@ from scripts.ingestion_batch import (
     lister_sources,
 )
 from scripts.quarantaine import mettre_en_quarantaine
+from scripts.transformation_silver import (
+    CHEMIN_SILVER_CSV_DEFAUT,
+    executer_pipeline_silver,
+)
 from scripts.validation_donnees import (
     charger_contrat_donnees,
     controler_doublons_inter_fichiers,
@@ -368,6 +377,50 @@ def pipeline_projet():
         }
 
     @task
+    def initialiser_base_sqlite(info_manifeste: dict) -> dict:
+        """Initialise la base SQLite métier et crée les tables bronze_lectures et silver_lectures."""
+        chemin_bd = initialiser_base(CHEMIN_BD_DEFAUT)
+        print(f"[SQLITE] Base initialisée : {chemin_bd}")
+        return info_manifeste
+
+    @task
+    def charger_et_transformer_silver_sqlite(info_manifeste: dict) -> dict:
+        """
+        Lit exclusivement le manifeste du run courant, charge bronze_lectures et
+        silver_lectures dans une transaction SQLite unique et génère releves_silver.csv.
+        """
+        bilan = executer_pipeline_silver(
+            chemin_manifeste=RACINE_PROJET / info_manifeste["chemin_manifeste"],
+            dossier_racine=RACINE_PROJET,
+        )
+        print(
+            f"[SILVER-LOAD] lus={bilan['nb_releves_lus']}, "
+            f"bronze={bilan['nb_releves_charges_bronze_relationnel']}, "
+            f"silver={bilan['nb_releves_charges_silver']}, "
+            f"insertions_silver={bilan['insertions_lot_silver']}, "
+            f"deja_presents={bilan['deja_presents_silver']}"
+        )
+        return bilan
+
+    @task
+    def verifier_silver(bilan_silver: dict) -> dict:
+        """Vérifie la cohérence entre bronze_lectures, silver_lectures et releves_silver.csv."""
+        stats = verifier_contenu_tables(CHEMIN_BD_DEFAUT)
+        assert stats["nb_bronze_lectures"] == stats["nb_silver_lectures"] == bilan_silver["nb_releves_csv_silver"]
+        assert stats["nb_udi_uniques"] == stats["nb_silver_lectures"]
+        assert stats["nb_machines_distinctes"] == 20
+        assert CHEMIN_SILVER_CSV_DEFAUT.is_file()
+        with open(CHEMIN_SILVER_CSV_DEFAUT, "r", encoding="utf-8", newline="") as f_csv:
+            nb_lignes_csv = sum(1 for _ in csv.reader(f_csv)) - 1
+        assert nb_lignes_csv == stats["nb_silver_lectures"]
+        print(
+            f"[SILVER-VERIF] bronze={stats['nb_bronze_lectures']}, "
+            f"silver={stats['nb_silver_lectures']}, csv={nb_lignes_csv}, "
+            f"machines={stats['nb_machines_distinctes']}, pannes={stats['nb_pannes_machine']}"
+        )
+        return stats
+
+    @task
     def traiter_quarantaine(synthese_validation: dict) -> dict:
         """Copie les fichiers invalides vers data/quarantine/ avec leurs rapports .erreurs.txt."""
         resultats_q = []
@@ -430,7 +483,7 @@ def pipeline_projet():
     def fin(bilan_global: dict) -> str:
         """Confirme la réussite de l'ingestion Bronze, de la validation et du routage."""
         message = (
-            f"Pipeline Bronze + Qualité terminé : "
+            f"Pipeline Bronze + Qualité + Silver terminé : "
             f"{bilan_global['nb_fichiers_valides']}/{bilan_global['nb_fichiers_analyses']} fichiers valides "
             f"({bilan_global['taux_conformite_pct']} %), "
             f"{bilan_global['nb_releves_acceptes']} relevés acceptés, "
@@ -439,7 +492,7 @@ def pipeline_projet():
         print(message)
         return message
 
-    # Graphe de dépendances Phase 2 + Phase 3 :
+    # Graphe de dépendances Phase 2 + Phase 3 + Phase 4 :
     t_debut = debut()
     t_depot = deposer_sources_landing()
     t_fichiers = attendre_fichiers_landing()
@@ -456,11 +509,15 @@ def pipeline_projet():
     t_branche = brancher_apres_validation(t_synthese)
 
     t_silver_prep = preparer_manifeste_silver(t_synthese)
+    t_init_bd = initialiser_base_sqlite(t_silver_prep)
+    t_charge_silver = charger_et_transformer_silver_sqlite(t_init_bd)
+    t_verif_silver = verifier_silver(t_charge_silver)
+
     t_quarantaine = traiter_quarantaine(t_synthese)
     t_branche >> [t_silver_prep, t_quarantaine]
 
     t_bilan = bilan_qualite(t_synthese)
-    [t_silver_prep, t_quarantaine] >> t_bilan
+    [t_verif_silver, t_quarantaine] >> t_bilan
     fin(t_bilan)
 
 
