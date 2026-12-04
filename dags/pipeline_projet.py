@@ -48,6 +48,14 @@ from scripts.ingestion_sql import (
     charger_silver_machines_depuis_bronze,
     extraire_et_archiver_referentiel_sql,
 )
+from scripts.production_gold import (
+    CHEMIN_BILAN_GOLD_DEFAUT,
+    DOSSIER_GOLD_DEFAUT,
+    exporter_tables_gold,
+    produire_alertes_gold as executer_alertes_gold,
+    produire_indicateurs_gold as executer_indicateurs_gold,
+    produire_qualite_gold as executer_qualite_gold,
+)
 from scripts.quarantaine import mettre_en_quarantaine
 from scripts.transformation_silver import CHEMIN_SILVER_CSV_DEFAUT
 from scripts.validation_donnees import (
@@ -526,6 +534,28 @@ def pipeline_projet():
         }
 
     @task
+    def produire_indicateurs_gold(_verif_inc: dict) -> dict:
+        """Calcule les tables d'agrégation SQL `gold_sante_par_type` et `gold_stats_journalieres`."""
+        res = executer_indicateurs_gold(chemin_bd=CHEMIN_BD_DEFAUT)
+        print(
+            f"[GOLD-INDICATEURS] variantes={res['nb_variantes']}, "
+            f"jours={res['nb_jours_agreges']}, total={res['total_releves']}, "
+            f"a_surveiller={res['nb_releves_a_surveiller']} ({res['taux_global_risque_pct']} %)"
+        )
+        return res
+
+    @task
+    def produire_alertes_gold(_ind_gold: dict) -> dict:
+        """Crée et actualise par UPSERT la table `gold_alertes` (ACTIVE / RESOLUE)."""
+        res = executer_alertes_gold(chemin_bd=CHEMIN_BD_DEFAUT)
+        print(
+            f"[GOLD-ALERTES] actives={res['nb_alertes_actives']}, "
+            f"resolues={res['nb_alertes_resolues']}, "
+            f"resolues_lot={res['nb_alertes_resolues_lot']}"
+        )
+        return res
+
+    @task
     def traiter_quarantaine(synthese_validation: dict) -> dict:
         """Copie les fichiers invalides vers data/quarantine/ avec leurs rapports .erreurs.txt."""
         resultats_q = []
@@ -585,6 +615,110 @@ def pipeline_projet():
         return bilan
 
     @task
+    def produire_qualite_gold(bilan_global: dict, **context) -> dict:
+        """Enregistre l'indicateur de qualité du run courant dans `gold_qualite`."""
+        ti = context["ti"]
+        resume_inc = ti.xcom_pull(task_ids="charger_incremental_sqlite")
+        ligne = executer_qualite_gold(
+            bilan_qualite=bilan_global,
+            resume_incremental=resume_inc,
+            run_id=context.get("run_id"),
+            chemin_bd=CHEMIN_BD_DEFAUT,
+        )
+        print(
+            f"[GOLD-QUALITE] run_id={ligne['run_id']}, "
+            f"conformite_fichiers={ligne['taux_conformite_fichiers_pct']} %, "
+            f"acceptes={ligne['nb_releves_acceptes']}, "
+            f"inseres={ligne['nb_releves_inseres']}"
+        )
+        return ligne
+
+    @task
+    def exporter_gold(_ligne_qualite: dict, **context) -> dict:
+        """Exporte atomiquement les 4 CSV Gold et génère `data/output/bilan_gold.json`."""
+        ti = context["ti"]
+        bilan_global = ti.xcom_pull(task_ids="bilan_qualite")
+        resume_inc = ti.xcom_pull(task_ids="charger_incremental_sqlite")
+        bilan_gold = exporter_tables_gold(
+            bilan_qualite=bilan_global,
+            resume_incremental=resume_inc,
+            run_id=context.get("run_id"),
+            chemin_bd=CHEMIN_BD_DEFAUT,
+            dossier_gold=DOSSIER_GOLD_DEFAUT,
+            chemin_bilan_gold=CHEMIN_BILAN_GOLD_DEFAUT,
+        )
+        print(
+            f"[GOLD-EXPORT] alertes_actives={bilan_gold['nb_alertes_actives']}, "
+            f"jours={bilan_gold['nb_jours_agreges']}, "
+            f"bilan={CHEMIN_BILAN_GOLD_DEFAUT}"
+        )
+        return bilan_gold
+
+    @task
+    def verifier_gold(bilan_gold: dict, **context) -> dict:
+        """Vérifie la cohérence des 4 tables Gold SQLite, des 4 CSV et de `bilan_gold.json`."""
+        ti = context["ti"]
+        alertes_res = ti.xcom_pull(task_ids="produire_alertes_gold")
+        run_id = bilan_gold["run_id"]
+        assert CHEMIN_BILAN_GOLD_DEFAUT.is_file()
+
+        connexion = ouvrir_connexion(CHEMIN_BD_DEFAUT)
+        try:
+            nb_q = int(
+                connexion.execute(
+                    "SELECT COUNT(*) FROM gold_qualite WHERE run_id = ?", (run_id,)
+                ).fetchone()[0]
+            )
+            assert nb_q == 1, f"Ligne gold_qualite absente ou dupliquée pour {run_id}"
+            total_q = int(connexion.execute("SELECT COUNT(*) FROM gold_qualite").fetchone()[0])
+
+            with open(DOSSIER_GOLD_DEFAUT / "qualite.csv", "r", encoding="utf-8", newline="") as f_q:
+                assert sum(1 for _ in csv.reader(f_q)) - 1 == total_q
+
+            if alertes_res is not None:
+                stats = verifier_contenu_tables(CHEMIN_BD_DEFAUT)
+                wm_reel = calculer_watermark_reel(connexion)
+                etat = connexion.execute(
+                    "SELECT watermark_date_mesure, watermark_udi FROM etat_pipeline "
+                    "WHERE flux_id = 'silver_lectures'"
+                ).fetchone()
+                assert (etat["watermark_date_mesure"], int(etat["watermark_udi"])) == wm_reel
+
+                s_type = int(
+                    connexion.execute("SELECT COALESCE(SUM(nb_releves), 0) FROM gold_sante_par_type").fetchone()[0]
+                )
+                s_jour = int(
+                    connexion.execute("SELECT COALESCE(SUM(nb_releves), 0) FROM gold_stats_journalieres").fetchone()[0]
+                )
+                assert s_type == s_jour == stats["nb_silver_lectures"]
+
+                nb_type = int(connexion.execute("SELECT COUNT(*) FROM gold_sante_par_type").fetchone()[0])
+                nb_jour = int(connexion.execute("SELECT COUNT(*) FROM gold_stats_journalieres").fetchone()[0])
+                nb_alt = int(connexion.execute("SELECT COUNT(*) FROM gold_alertes").fetchone()[0])
+
+                for nom_csv, attendu in (
+                    ("sante_par_type.csv", nb_type),
+                    ("alertes.csv", nb_alt),
+                    ("stats_journalieres.csv", nb_jour),
+                ):
+                    chemin_csv = DOSSIER_GOLD_DEFAUT / nom_csv
+                    assert chemin_csv.is_file(), f"CSV Gold manquant : {chemin_csv}"
+                    with open(chemin_csv, "r", encoding="utf-8", newline="") as f_c:
+                        assert sum(1 for _ in csv.reader(f_c)) - 1 == attendu
+        finally:
+            fermer_connexion(connexion)
+
+        print(
+            f"[GOLD-VERIF] run_id={run_id}, silver={bilan_gold['nb_releves_silver']}, "
+            f"alertes_actives={bilan_gold['nb_alertes_actives']}, jours={bilan_gold['nb_jours_agreges']}"
+        )
+        return {
+            "run_id": run_id,
+            "nb_alertes_actives": bilan_gold["nb_alertes_actives"],
+            "nb_jours_agreges": bilan_gold["nb_jours_agreges"],
+        }
+
+    @task
     def fin(bilan_global: dict) -> str:
         """Confirme la réussite de l'ingestion Bronze, de la validation et du routage."""
         message = (
@@ -624,12 +758,19 @@ def pipeline_projet():
     t_export_inc = exporter_silver_et_anomalies(t_enrichir_sql)
     t_verif_inc = verifier_etat_incremental(t_export_inc)
 
+    t_gold_ind = produire_indicateurs_gold(t_verif_inc)
+    t_gold_alertes = produire_alertes_gold(t_gold_ind)
+
     t_quarantaine = traiter_quarantaine(t_synthese)
     t_branche >> [t_silver_prep, t_quarantaine]
 
     t_bilan = bilan_qualite(t_synthese)
-    [t_verif_inc, t_quarantaine] >> t_bilan
-    fin(t_bilan)
+    [t_gold_alertes, t_quarantaine] >> t_bilan
+
+    t_gold_qualite = produire_qualite_gold(t_bilan)
+    t_gold_export = exporter_gold(t_gold_qualite)
+    t_gold_verif = verifier_gold(t_gold_export)
+    t_gold_verif >> fin(t_bilan)
 
 
 pipeline_projet()

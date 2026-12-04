@@ -315,6 +315,122 @@ def creer_tables_etat_incremental(connexion: sqlite3.Connection) -> None:
         connexion.execute(sql_idx_registre)
 
 
+def creer_tables_gold(connexion: sqlite3.Connection) -> None:
+    """
+    Crée les quatre tables de la couche Gold si elles n'existent pas encore :
+      - gold_sante_par_type
+      - gold_alertes
+      - gold_stats_journalieres
+      - gold_qualite
+    """
+    sql_sante_type = """
+    CREATE TABLE IF NOT EXISTS gold_sante_par_type (
+        type_produit TEXT PRIMARY KEY CHECK (type_produit IN ('L', 'M', 'H')),
+        nb_releves INTEGER NOT NULL CHECK (nb_releves >= 0),
+        nb_releves_normaux INTEGER NOT NULL CHECK (nb_releves_normaux >= 0),
+        nb_releves_a_surveiller INTEGER NOT NULL CHECK (nb_releves_a_surveiller >= 0),
+        taux_releves_a_risque_pct REAL NOT NULL,
+        nb_risques_thermiques INTEGER NOT NULL CHECK (nb_risques_thermiques >= 0),
+        nb_risques_puissance INTEGER NOT NULL CHECK (nb_risques_puissance >= 0),
+        nb_risques_surcharge INTEGER NOT NULL CHECK (nb_risques_surcharge >= 0),
+        nb_risques_usure INTEGER NOT NULL CHECK (nb_risques_usure >= 0),
+        nb_pannes_historiques INTEGER NOT NULL CHECK (nb_pannes_historiques >= 0),
+        temperature_air_moyenne_k REAL NOT NULL,
+        temperature_process_moyenne_k REAL NOT NULL,
+        vitesse_rotation_moyenne_rpm REAL NOT NULL,
+        couple_moyen_nm REAL NOT NULL,
+        puissance_moyenne_w REAL NOT NULL,
+        usure_moyenne_min REAL NOT NULL,
+        date_actualisation TEXT NOT NULL
+    );
+    """
+
+    sql_alertes = """
+    CREATE TABLE IF NOT EXISTS gold_alertes (
+        alerte_id TEXT PRIMARY KEY,
+        udi INTEGER NOT NULL UNIQUE CHECK (udi >= 1),
+        machine_id TEXT NOT NULL,
+        nom_machine TEXT,
+        atelier TEXT,
+        emplacement TEXT,
+        date_mesure TEXT NOT NULL,
+        type_produit TEXT NOT NULL CHECK (type_produit IN ('L', 'M', 'H')),
+        risque_thermique INTEGER NOT NULL CHECK (risque_thermique IN (0, 1)),
+        risque_puissance INTEGER NOT NULL CHECK (risque_puissance IN (0, 1)),
+        risque_surcharge INTEGER NOT NULL CHECK (risque_surcharge IN (0, 1)),
+        risque_usure INTEGER NOT NULL CHECK (risque_usure IN (0, 1)),
+        nombre_risques INTEGER NOT NULL CHECK (nombre_risques >= 0),
+        motifs_risque TEXT NOT NULL,
+        statut_sante TEXT NOT NULL CHECK (statut_sante IN ('NORMAL', 'A_SURVEILLER')),
+        version_regles TEXT NOT NULL,
+        date_creation_alerte TEXT NOT NULL,
+        date_actualisation TEXT NOT NULL,
+        etat_alerte TEXT NOT NULL CHECK (etat_alerte IN ('ACTIVE', 'RESOLUE'))
+    );
+    """
+
+    sql_idx_alertes = """
+    CREATE INDEX IF NOT EXISTS idx_gold_alertes_etat_date
+    ON gold_alertes (etat_alerte, date_mesure);
+    """
+
+    sql_stats_jour = """
+    CREATE TABLE IF NOT EXISTS gold_stats_journalieres (
+        date_jour TEXT PRIMARY KEY,
+        nb_releves INTEGER NOT NULL CHECK (nb_releves >= 0),
+        nb_machines_distinctes INTEGER NOT NULL CHECK (nb_machines_distinctes >= 0),
+        nb_releves_normaux INTEGER NOT NULL CHECK (nb_releves_normaux >= 0),
+        nb_releves_a_surveiller INTEGER NOT NULL CHECK (nb_releves_a_surveiller >= 0),
+        taux_releves_a_risque_pct REAL NOT NULL,
+        nb_pannes_historiques INTEGER NOT NULL CHECK (nb_pannes_historiques >= 0),
+        nb_risques_thermiques INTEGER NOT NULL CHECK (nb_risques_thermiques >= 0),
+        nb_risques_puissance INTEGER NOT NULL CHECK (nb_risques_puissance >= 0),
+        nb_risques_surcharge INTEGER NOT NULL CHECK (nb_risques_surcharge >= 0),
+        nb_risques_usure INTEGER NOT NULL CHECK (nb_risques_usure >= 0),
+        temperature_air_moyenne_k REAL NOT NULL,
+        temperature_process_moyenne_k REAL NOT NULL,
+        ecart_temperature_moyen_k REAL NOT NULL,
+        puissance_moyenne_w REAL NOT NULL,
+        puissance_min_w REAL NOT NULL,
+        puissance_max_w REAL NOT NULL,
+        couple_moyen_nm REAL NOT NULL,
+        usure_moyenne_min REAL NOT NULL,
+        date_actualisation TEXT NOT NULL
+    );
+    """
+
+    sql_qualite = """
+    CREATE TABLE IF NOT EXISTS gold_qualite (
+        run_id TEXT PRIMARY KEY,
+        date_execution TEXT NOT NULL,
+        version_contrat TEXT NOT NULL,
+        nb_fichiers_analyses INTEGER NOT NULL CHECK (nb_fichiers_analyses >= 0),
+        nb_fichiers_valides INTEGER NOT NULL CHECK (nb_fichiers_valides >= 0),
+        nb_fichiers_invalides INTEGER NOT NULL CHECK (nb_fichiers_invalides >= 0),
+        taux_conformite_fichiers_pct REAL NOT NULL,
+        nb_releves_acceptes INTEGER NOT NULL CHECK (nb_releves_acceptes >= 0),
+        nb_udi_uniques INTEGER NOT NULL CHECK (nb_udi_uniques >= 0),
+        nb_doublons INTEGER NOT NULL CHECK (nb_doublons >= 0),
+        nb_fichiers_quarantaine INTEGER NOT NULL CHECK (nb_fichiers_quarantaine >= 0),
+        nb_erreurs_schema_drift INTEGER NOT NULL CHECK (nb_erreurs_schema_drift >= 0),
+        nb_erreurs_syntaxe_json INTEGER NOT NULL CHECK (nb_erreurs_syntaxe_json >= 0),
+        nb_erreurs_type INTEGER NOT NULL CHECK (nb_erreurs_type >= 0),
+        nb_erreurs_valeurs_manquantes INTEGER NOT NULL CHECK (nb_erreurs_valeurs_manquantes >= 0),
+        nb_erreurs_fichier_vide INTEGER NOT NULL CHECK (nb_erreurs_fichier_vide >= 0),
+        nb_releves_inseres INTEGER NOT NULL CHECK (nb_releves_inseres >= 0),
+        nb_releves_mis_a_jour INTEGER NOT NULL CHECK (nb_releves_mis_a_jour >= 0),
+        nb_releves_arrives_en_retard INTEGER NOT NULL CHECK (nb_releves_arrives_en_retard >= 0)
+    );
+    """
+
+    with connexion:
+        connexion.execute(sql_sante_type)
+        connexion.execute(sql_alertes)
+        connexion.execute(sql_idx_alertes)
+        connexion.execute(sql_stats_jour)
+        connexion.execute(sql_qualite)
+
+
 def initialiser_base(chemin_bd: Path | str = CHEMIN_BD_DEFAUT) -> Path:
     """Initialise la base SQLite et applique les migrations non destructives."""
     chemin_bd = Path(chemin_bd)
@@ -325,6 +441,7 @@ def initialiser_base(chemin_bd: Path | str = CHEMIN_BD_DEFAUT) -> Path:
         migrer_schema_silver_anomalies(connexion)
         migrer_schema_bloc6(connexion)
         creer_tables_etat_incremental(connexion)
+        creer_tables_gold(connexion)
     finally:
         fermer_connexion(connexion)
     return chemin_bd
