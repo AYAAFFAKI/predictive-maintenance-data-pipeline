@@ -20,3 +20,7 @@ data/silver/*
 
 data/gold/*
 !data/gold/.gitkeep
+
+# Cache Python
+__pycache__/
+*.pyc
