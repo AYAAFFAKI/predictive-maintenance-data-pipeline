@@ -116,12 +116,332 @@ def creer_tables(connexion: sqlite3.Connection) -> None:
         connexion.execute(sql_index_date)
 
 
+def creer_table_silver_machines(connexion: sqlite3.Connection) -> None:
+    """Crée la table `silver_machines` (clé primaire `machine_id`) si absente."""
+    sql_machines = """
+    CREATE TABLE IF NOT EXISTS silver_machines (
+        machine_id TEXT PRIMARY KEY,
+        nom_machine TEXT NOT NULL,
+        atelier TEXT NOT NULL,
+        emplacement TEXT NOT NULL,
+        date_mise_service TEXT NOT NULL,
+        source_donnee TEXT NOT NULL,
+        fichier_source TEXT NOT NULL,
+        sha256_source TEXT NOT NULL,
+        date_chargement TEXT NOT NULL
+    );
+    """
+    with connexion:
+        connexion.execute(sql_machines)
+
+
+def migrer_schema_silver_anomalies(connexion: sqlite3.Connection) -> list[str]:
+    """
+    Migration non destructive de `silver_lectures` via ALTER TABLE ADD COLUMN
+    pour ajouter les variables métier et indicateurs de risque sans perdre les
+    données ou dates de chargement existantes.
+    """
+    colonnes_existantes = {
+        ligne["name"]
+        for ligne in connexion.execute("PRAGMA table_info(silver_lectures)").fetchall()
+    }
+
+    nouvelles_colonnes = [
+        ("ecart_temperature_k", "REAL"),
+        ("puissance_w", "REAL"),
+        ("charge_usure", "REAL"),
+        ("risque_thermique", "INTEGER CHECK (risque_thermique IN (0, 1))"),
+        ("risque_puissance", "INTEGER CHECK (risque_puissance IN (0, 1))"),
+        ("risque_surcharge", "INTEGER CHECK (risque_surcharge IN (0, 1))"),
+        ("risque_usure", "INTEGER CHECK (risque_usure IN (0, 1))"),
+        ("nombre_risques", "INTEGER CHECK (nombre_risques >= 0)"),
+        ("risque_global", "INTEGER CHECK (risque_global IN (0, 1))"),
+        ("statut_sante", "TEXT CHECK (statut_sante IN ('NORMAL', 'A_SURVEILLER'))"),
+        ("motifs_risque", "TEXT"),
+        ("version_regles", "TEXT"),
+    ]
+
+    ajoutees = []
+    with connexion:
+        for nom_col, definition in nouvelles_colonnes:
+            if nom_col not in colonnes_existantes:
+                connexion.execute(
+                    f"ALTER TABLE silver_lectures ADD COLUMN {nom_col} {definition}"
+                )
+                ajoutees.append(nom_col)
+    return ajoutees
+
+
+def creer_vue_silver_enrichie(connexion: sqlite3.Connection) -> None:
+    """
+    Crée (ou met à jour la définition de) la vue SQL `v_silver_lectures_enrichies`
+    par LEFT JOIN sur `machine_id` entre `silver_lectures` et `silver_machines`.
+    """
+    creer_table_silver_machines(connexion)
+    migrer_schema_silver_anomalies(connexion)
+
+    sql_vue = """
+    CREATE VIEW IF NOT EXISTS v_silver_lectures_enrichies AS
+    SELECT
+        l.udi,
+        l.product_id,
+        l.type_produit,
+        l.temperature_air_k,
+        l.temperature_process_k,
+        l.vitesse_rotation_rpm,
+        l.couple_nm,
+        l.usure_outil_min,
+        l.panne_machine,
+        l.twf,
+        l.hdf,
+        l.pwf,
+        l.osf,
+        l.rnf,
+        l.machine_id,
+        l.date_mesure,
+        l.source_donnee,
+        l.fichier_source,
+        l.sha256_source,
+        l.date_chargement,
+        l.version_contrat,
+        l.ecart_temperature_k,
+        l.puissance_w,
+        l.charge_usure,
+        l.risque_thermique,
+        l.risque_puissance,
+        l.risque_surcharge,
+        l.risque_usure,
+        l.nombre_risques,
+        l.risque_global,
+        l.statut_sante,
+        l.motifs_risque,
+        l.version_regles,
+        m.nom_machine,
+        m.atelier,
+        m.emplacement,
+        m.date_mise_service,
+        CASE WHEN m.machine_id IS NOT NULL THEN 1 ELSE 0 END AS machine_referencee
+    FROM silver_lectures AS l
+    LEFT JOIN silver_machines AS m
+        ON l.machine_id = m.machine_id;
+    """
+    with connexion:
+        connexion.execute(sql_vue)
+
+
+def _colonnes_table(connexion: sqlite3.Connection, nom_table: str) -> set[str]:
+    """Retourne l'ensemble des noms de colonnes actuels d'une table SQLite."""
+    return {
+        ligne["name"]
+        for ligne in connexion.execute(f"PRAGMA table_info({nom_table})").fetchall()
+    }
+
+
+def migrer_schema_bloc6(connexion: sqlite3.Connection) -> dict[str, list[str]]:
+    """
+    Migration non destructive du Bloc 6 via ALTER TABLE ADD COLUMN :
+    ajoute `date_mise_a_jour` et `empreinte_contenu` sur `bronze_lectures`,
+    `silver_lectures` et `silver_machines`, ainsi que l'index composite
+    `(date_mesure, udi)` pour le calcul rapide du Watermark.
+    """
+    tables_cibles = ("bronze_lectures", "silver_lectures", "silver_machines")
+    colonnes_bloc6 = (
+        ("date_mise_a_jour", "TEXT"),
+        ("empreinte_contenu", "TEXT"),
+    )
+    ajouts: dict[str, list[str]] = {t: [] for t in tables_cibles}
+
+    with connexion:
+        for table in tables_cibles:
+            existantes = _colonnes_table(connexion, table)
+            for nom_col, definition in colonnes_bloc6:
+                if nom_col not in existantes:
+                    connexion.execute(
+                        f"ALTER TABLE {table} ADD COLUMN {nom_col} {definition}"
+                    )
+                    ajouts[table].append(nom_col)
+        connexion.execute(
+            "CREATE INDEX IF NOT EXISTS idx_silver_date_udi "
+            "ON silver_lectures (date_mesure, udi);"
+        )
+    return ajouts
+
+
+def creer_tables_etat_incremental(connexion: sqlite3.Connection) -> None:
+    """
+    Crée les tables techniques persistantes `etat_pipeline` (Watermark) et
+    `registre_fichiers_charges` (historique des fichiers chargés avec succès).
+    """
+    sql_etat = """
+    CREATE TABLE IF NOT EXISTS etat_pipeline (
+        flux_id TEXT PRIMARY KEY,
+        watermark_date_mesure TEXT NOT NULL,
+        watermark_udi INTEGER NOT NULL CHECK (watermark_udi >= 0),
+        dernier_run_id TEXT,
+        derniere_date_maj_etat TEXT NOT NULL,
+        nb_total_releves INTEGER NOT NULL CHECK (nb_total_releves >= 0),
+        nb_fichiers_valides_cumul INTEGER NOT NULL CHECK (nb_fichiers_valides_cumul >= 0),
+        statut_dernier_traitement TEXT NOT NULL,
+        version_contrat TEXT NOT NULL,
+        version_regles_metier TEXT NOT NULL
+    );
+    """
+
+    sql_registre = """
+    CREATE TABLE IF NOT EXISTS registre_fichiers_charges (
+        id_registre INTEGER PRIMARY KEY AUTOINCREMENT,
+        flux_id TEXT NOT NULL,
+        nom_fichier TEXT NOT NULL,
+        chemin_bronze TEXT NOT NULL,
+        source_donnee TEXT NOT NULL,
+        sha256_fichier TEXT NOT NULL,
+        version_contrat TEXT NOT NULL,
+        nb_releves INTEGER NOT NULL CHECK (nb_releves >= 0),
+        statut_chargement TEXT NOT NULL,
+        date_chargement TEXT NOT NULL,
+        dernier_run_id TEXT,
+        UNIQUE (flux_id, chemin_bronze, sha256_fichier)
+    );
+    """
+
+    sql_idx_registre = """
+    CREATE INDEX IF NOT EXISTS idx_registre_flux_fichier
+    ON registre_fichiers_charges (flux_id, nom_fichier);
+    """
+
+    with connexion:
+        connexion.execute(sql_etat)
+        connexion.execute(sql_registre)
+        connexion.execute(sql_idx_registre)
+
+
+def creer_tables_gold(connexion: sqlite3.Connection) -> None:
+    """
+    Crée les quatre tables de la couche Gold si elles n'existent pas encore :
+      - gold_sante_par_type
+      - gold_alertes
+      - gold_stats_journalieres
+      - gold_qualite
+    """
+    sql_sante_type = """
+    CREATE TABLE IF NOT EXISTS gold_sante_par_type (
+        type_produit TEXT PRIMARY KEY CHECK (type_produit IN ('L', 'M', 'H')),
+        nb_releves INTEGER NOT NULL CHECK (nb_releves >= 0),
+        nb_releves_normaux INTEGER NOT NULL CHECK (nb_releves_normaux >= 0),
+        nb_releves_a_surveiller INTEGER NOT NULL CHECK (nb_releves_a_surveiller >= 0),
+        taux_releves_a_risque_pct REAL NOT NULL,
+        nb_risques_thermiques INTEGER NOT NULL CHECK (nb_risques_thermiques >= 0),
+        nb_risques_puissance INTEGER NOT NULL CHECK (nb_risques_puissance >= 0),
+        nb_risques_surcharge INTEGER NOT NULL CHECK (nb_risques_surcharge >= 0),
+        nb_risques_usure INTEGER NOT NULL CHECK (nb_risques_usure >= 0),
+        nb_pannes_historiques INTEGER NOT NULL CHECK (nb_pannes_historiques >= 0),
+        temperature_air_moyenne_k REAL NOT NULL,
+        temperature_process_moyenne_k REAL NOT NULL,
+        vitesse_rotation_moyenne_rpm REAL NOT NULL,
+        couple_moyen_nm REAL NOT NULL,
+        puissance_moyenne_w REAL NOT NULL,
+        usure_moyenne_min REAL NOT NULL,
+        date_actualisation TEXT NOT NULL
+    );
+    """
+
+    sql_alertes = """
+    CREATE TABLE IF NOT EXISTS gold_alertes (
+        alerte_id TEXT PRIMARY KEY,
+        udi INTEGER NOT NULL UNIQUE CHECK (udi >= 1),
+        machine_id TEXT NOT NULL,
+        nom_machine TEXT,
+        atelier TEXT,
+        emplacement TEXT,
+        date_mesure TEXT NOT NULL,
+        type_produit TEXT NOT NULL CHECK (type_produit IN ('L', 'M', 'H')),
+        risque_thermique INTEGER NOT NULL CHECK (risque_thermique IN (0, 1)),
+        risque_puissance INTEGER NOT NULL CHECK (risque_puissance IN (0, 1)),
+        risque_surcharge INTEGER NOT NULL CHECK (risque_surcharge IN (0, 1)),
+        risque_usure INTEGER NOT NULL CHECK (risque_usure IN (0, 1)),
+        nombre_risques INTEGER NOT NULL CHECK (nombre_risques >= 0),
+        motifs_risque TEXT NOT NULL,
+        statut_sante TEXT NOT NULL CHECK (statut_sante IN ('NORMAL', 'A_SURVEILLER')),
+        version_regles TEXT NOT NULL,
+        date_creation_alerte TEXT NOT NULL,
+        date_actualisation TEXT NOT NULL,
+        etat_alerte TEXT NOT NULL CHECK (etat_alerte IN ('ACTIVE', 'RESOLUE'))
+    );
+    """
+
+    sql_idx_alertes = """
+    CREATE INDEX IF NOT EXISTS idx_gold_alertes_etat_date
+    ON gold_alertes (etat_alerte, date_mesure);
+    """
+
+    sql_stats_jour = """
+    CREATE TABLE IF NOT EXISTS gold_stats_journalieres (
+        date_jour TEXT PRIMARY KEY,
+        nb_releves INTEGER NOT NULL CHECK (nb_releves >= 0),
+        nb_machines_distinctes INTEGER NOT NULL CHECK (nb_machines_distinctes >= 0),
+        nb_releves_normaux INTEGER NOT NULL CHECK (nb_releves_normaux >= 0),
+        nb_releves_a_surveiller INTEGER NOT NULL CHECK (nb_releves_a_surveiller >= 0),
+        taux_releves_a_risque_pct REAL NOT NULL,
+        nb_pannes_historiques INTEGER NOT NULL CHECK (nb_pannes_historiques >= 0),
+        nb_risques_thermiques INTEGER NOT NULL CHECK (nb_risques_thermiques >= 0),
+        nb_risques_puissance INTEGER NOT NULL CHECK (nb_risques_puissance >= 0),
+        nb_risques_surcharge INTEGER NOT NULL CHECK (nb_risques_surcharge >= 0),
+        nb_risques_usure INTEGER NOT NULL CHECK (nb_risques_usure >= 0),
+        temperature_air_moyenne_k REAL NOT NULL,
+        temperature_process_moyenne_k REAL NOT NULL,
+        ecart_temperature_moyen_k REAL NOT NULL,
+        puissance_moyenne_w REAL NOT NULL,
+        puissance_min_w REAL NOT NULL,
+        puissance_max_w REAL NOT NULL,
+        couple_moyen_nm REAL NOT NULL,
+        usure_moyenne_min REAL NOT NULL,
+        date_actualisation TEXT NOT NULL
+    );
+    """
+
+    sql_qualite = """
+    CREATE TABLE IF NOT EXISTS gold_qualite (
+        run_id TEXT PRIMARY KEY,
+        date_execution TEXT NOT NULL,
+        version_contrat TEXT NOT NULL,
+        nb_fichiers_analyses INTEGER NOT NULL CHECK (nb_fichiers_analyses >= 0),
+        nb_fichiers_valides INTEGER NOT NULL CHECK (nb_fichiers_valides >= 0),
+        nb_fichiers_invalides INTEGER NOT NULL CHECK (nb_fichiers_invalides >= 0),
+        taux_conformite_fichiers_pct REAL NOT NULL,
+        nb_releves_acceptes INTEGER NOT NULL CHECK (nb_releves_acceptes >= 0),
+        nb_udi_uniques INTEGER NOT NULL CHECK (nb_udi_uniques >= 0),
+        nb_doublons INTEGER NOT NULL CHECK (nb_doublons >= 0),
+        nb_fichiers_quarantaine INTEGER NOT NULL CHECK (nb_fichiers_quarantaine >= 0),
+        nb_erreurs_schema_drift INTEGER NOT NULL CHECK (nb_erreurs_schema_drift >= 0),
+        nb_erreurs_syntaxe_json INTEGER NOT NULL CHECK (nb_erreurs_syntaxe_json >= 0),
+        nb_erreurs_type INTEGER NOT NULL CHECK (nb_erreurs_type >= 0),
+        nb_erreurs_valeurs_manquantes INTEGER NOT NULL CHECK (nb_erreurs_valeurs_manquantes >= 0),
+        nb_erreurs_fichier_vide INTEGER NOT NULL CHECK (nb_erreurs_fichier_vide >= 0),
+        nb_releves_inseres INTEGER NOT NULL CHECK (nb_releves_inseres >= 0),
+        nb_releves_mis_a_jour INTEGER NOT NULL CHECK (nb_releves_mis_a_jour >= 0),
+        nb_releves_arrives_en_retard INTEGER NOT NULL CHECK (nb_releves_arrives_en_retard >= 0)
+    );
+    """
+
+    with connexion:
+        connexion.execute(sql_sante_type)
+        connexion.execute(sql_alertes)
+        connexion.execute(sql_idx_alertes)
+        connexion.execute(sql_stats_jour)
+        connexion.execute(sql_qualite)
+
+
 def initialiser_base(chemin_bd: Path | str = CHEMIN_BD_DEFAUT) -> Path:
-    """Initialise la base SQLite et crée les tables requises."""
+    """Initialise la base SQLite et applique les migrations non destructives."""
     chemin_bd = Path(chemin_bd)
     connexion = ouvrir_connexion(chemin_bd)
     try:
         creer_tables(connexion)
+        creer_table_silver_machines(connexion)
+        migrer_schema_silver_anomalies(connexion)
+        migrer_schema_bloc6(connexion)
+        creer_tables_etat_incremental(connexion)
+        creer_tables_gold(connexion)
     finally:
         fermer_connexion(connexion)
     return chemin_bd

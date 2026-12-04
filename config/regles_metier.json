@@ -1,0 +1,30 @@
+{
+  "nom_regles": "regles_detection_risques_ai4i2020",
+  "version": "1.0.0",
+  "source_scientifique": "https://archive.ics.uci.edu/dataset/601/ai4i+2020+predictive+maintenance+dataset",
+  "note": "Ces règles détectent des conditions à risque à partir des capteurs. Elles n'utilisent pas les indicateurs historiques de panne et ne prédisent pas les pannes aléatoires (RNF). type_produit désigne la variante produit (L, M, H), pas un type de machine.",
+  "risque_thermique": {
+    "ecart_temperature_max_exclusif_k": 8.6,
+    "vitesse_rotation_max_exclusif_rpm": 1380,
+    "condition": "ecart_temperature_k < 8.6 ET vitesse_rotation_rpm < 1380"
+  },
+  "risque_puissance": {
+    "puissance_min_exclusif_w": 3500.0,
+    "puissance_max_exclusif_w": 9000.0,
+    "condition": "puissance_w < 3500 OU puissance_w > 9000"
+  },
+  "risque_surcharge": {
+    "seuils_par_type_produit": {
+      "L": 11000.0,
+      "M": 12000.0,
+      "H": 13000.0
+    },
+    "condition": "charge_usure > seuil[type_produit] (strictement supérieur)"
+  },
+  "risque_usure": {
+    "seuil_preventif_min": 200,
+    "zone_historique_ai4i_min": 200,
+    "zone_historique_ai4i_max": 240,
+    "condition": "usure_outil_min >= 200 (maintien préventif du risque au-delà de 240 min)"
+  }
+}
