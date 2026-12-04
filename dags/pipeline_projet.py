@@ -1,10 +1,11 @@
 """
-Phase 2 - Étape 4 : DAG principal Airflow `pipeline_projet`.
+Phase 2 - Étapes 5, 6 et 7 : DAG principal Airflow `pipeline_projet`.
 
-Ce DAG orchestre la première version complète de l'ingestion multisource
-(Batch CSV/TXT/JSON + API REST Flask `mock-api`) vers Landing et Bronze, puis
-contrôle l'intégrité et la complétude des 12 archives et des 10 000 relevés
-valides (UDI 1 à 10000).
+Flux orchestré :
+- Branche Batch : debut -> deposer_sources_landing -> attendre_fichiers_landing (Sensor reschedule)
+                  -> archiver_batch_unitaire (.expand(), max 2 simultanées) -> verifier_bronze
+- Branche API   : debut -> ingestion_api -> verifier_bronze
+- Finalisation  : verifier_bronze -> fin
 """
 
 import csv
@@ -12,10 +13,17 @@ import json
 from datetime import datetime, timezone
 from pathlib import Path
 
-from airflow.sdk import dag, task
+from airflow.sdk import PokeReturnValue, dag, task
 
 from scripts.ingestion_api import ingerer_api
-from scripts.ingestion_batch import COLONNES_ATTENDUES, calculer_sha256, ingerer_batch
+from scripts.ingestion_batch import (
+    COLONNES_ATTENDUES,
+    archiver_depuis_landing,
+    calculer_sha256,
+    deposer_landing,
+    detecter_fichiers_landing,
+    lister_sources,
+)
 
 
 RACINE_PROJET = Path(__file__).resolve().parent.parent
@@ -43,41 +51,56 @@ def pipeline_projet():
         return {"demarrage_utc": horodatage, "statut": "ok"}
 
     @task
-    def ingestion_batch() -> dict:
+    def deposer_sources_landing() -> dict:
         """
-        Ingère les 9 fichiers Batch autorisés (3 valides + 6 fichiers de test)
-        via scripts/ingestion_batch.py et retourne un résumé XCom léger.
+        Dépose les 9 fichiers Batch autorisés de data/source/ vers data/landing/batch/
+        sans les archiver deux fois et en conservant leur date initiale de réception.
         """
-        resultats = ingerer_batch()
-        erreurs = [r for r in resultats if r["statut"] == "erreur"]
-
-        for r in resultats:
+        sources = lister_sources()
+        statuts = {}
+        for chemin_source in sources:
+            info = deposer_landing(chemin_source)
+            statuts[chemin_source.name] = info["statut_landing"]
             print(
-                f"[BATCH] {r['nom_fichier']} | statut={r['statut']} | "
-                f"bronze={r['chemin_bronze']} | sha256={r['empreinte_sha256']}"
+                f"[LANDING] {chemin_source.name} | statut={info['statut_landing']} | "
+                f"sha256={info['sha256'][:12]}..."
             )
+        return {"nb_fichiers": len(sources), "statuts": statuts}
 
-        if erreurs:
-            details = "; ".join(f"{e['nom_fichier']}: {e['erreur']}" for e in erreurs)
-            raise RuntimeError(f"Échec technique lors de l'ingestion Batch : {details}")
+    @task.sensor(poke_interval=5, timeout=120, mode="reschedule")
+    def attendre_fichiers_landing() -> PokeReturnValue:
+        """
+        Sensor Airflow en mode reschedule : attend que les 9 fichiers Batch attendus
+        soient prêts dans Landing (en excluant métadonnées, temporaires, registres,
+        démonstration et anciens fichiers obsolètes) et retourne la liste légère à mapper.
+        """
+        etat = detecter_fichiers_landing(dossier_racine=RACINE_PROJET)
+        print(
+            f"[SENSOR] Landing Batch : {etat['nb_trouves']}/{etat['nb_attendus']} fichiers "
+            f"(nouveaux={etat['nb_nouveaux']}, deja_archives={etat['nb_deja_archives']})"
+        )
+        if not etat["pret"]:
+            return PokeReturnValue(is_done=False)
+        return PokeReturnValue(is_done=True, xcom_value=etat["fichiers"])
 
-        return {
-            "nb_fichiers": len(resultats),
-            "nb_erreurs": 0,
-            "statuts": {r["nom_fichier"]: r["statut"] for r in resultats},
-            "archives": [
-                {
-                    "nom_fichier": r["nom_fichier"],
-                    "format": r["format"],
-                    "statut": r["statut"],
-                    "chemin_bronze": r["chemin_bronze"],
-                    "chemin_metadonnees": r["chemin_metadonnees"],
-                    "empreinte_sha256": r["empreinte_sha256"],
-                    "taille_octets": r["taille_octets"],
-                }
-                for r in resultats
-            ],
-        }
+    @task(max_active_tis_per_dagrun=2)
+    def archiver_batch_unitaire(entree: dict) -> dict:
+        """
+        Tâche mappée dynamiquement (1 instance par fichier, max 2 simultanées) :
+        archive un fichier depuis Landing vers Bronze avec ses métadonnées.
+        Lève une exception en cas d'erreur technique (lever_si_erreur=True).
+        """
+        resultat = archiver_depuis_landing(
+            chemin_source=RACINE_PROJET / entree["chemin_source"],
+            chemin_landing=RACINE_PROJET / entree["chemin_landing"],
+            dossier_racine=RACINE_PROJET,
+            lever_si_erreur=True,
+        )
+        print(
+            f"[BATCH-MAP] {resultat['nom_fichier']} | statut={resultat['statut']} | "
+            f"bronze={resultat['chemin_bronze']} | sha256={resultat['empreinte_sha256']}"
+        )
+        return resultat
 
     @task
     def ingestion_api() -> dict:
@@ -119,14 +142,13 @@ def pipeline_projet():
         }
 
     @task
-    def verifier_bronze(resume_batch: dict, resume_api: dict) -> dict:
+    def verifier_bronze(resultats_batch: list[dict], resume_api: dict) -> dict:
         """
-        Contrôle uniquement les archives référencées par ingestion_batch et
-        ingestion_api : présence des 12 archives + 12 métadonnées, préservation
-        des 6 fichiers invalides (sans les parser), et complétude des 10 000
-        relevés valides (UDI 1 à 10000, 16 colonnes/clés, 0 chevauchement).
+        Contrôle uniquement les 12 archives référencées (9 instances mappées Batch +
+        3 archives API) : métadonnées, SHA-256, 6 fichiers invalides préservés et
+        10 000 relevés valides (UDI 1 à 10000, 16 colonnes/clés, 0 chevauchement).
         """
-        archives_batch = resume_batch["archives"]
+        archives_batch = list(resultats_batch)
         archives_api = resume_api["archives"]
 
         assert len(archives_batch) == 9, f"9 archives Batch attendues, trouvé {len(archives_batch)}"
@@ -137,7 +159,7 @@ def pipeline_projet():
         udis_par_source = []
         nb_invalides_preserves = 0
 
-        # 1) Vérification des 9 archives Batch référencées
+        # 1) Vérification des 9 archives Batch issues du Dynamic Task Mapping
         for item in archives_batch:
             chemin_brz = RACINE_PROJET / item["chemin_bronze"]
             chemin_meta = RACINE_PROJET / item["chemin_metadonnees"]
@@ -233,13 +255,19 @@ def pipeline_projet():
         print(message)
         return message
 
-    # Graphe de dépendances : debut -> [ingestion_batch, ingestion_api] -> verifier_bronze -> fin
+    # Graphe de dépendances :
+    # debut -> [deposer_sources_landing -> attendre_fichiers_landing -> archiver_batch_unitaire.expand(), ingestion_api] -> verifier_bronze -> fin
     t_debut = debut()
-    t_batch = ingestion_batch()
+    t_depot = deposer_sources_landing()
+    t_fichiers = attendre_fichiers_landing()
+    t_archiver_batch = archiver_batch_unitaire.expand(entree=t_fichiers)
     t_api = ingestion_api()
-    t_debut >> [t_batch, t_api]
-    t_verif = verifier_bronze(t_batch, t_api)
-    t_fin = fin(t_verif)
+
+    t_debut >> [t_depot, t_api]
+    t_depot >> t_fichiers
+
+    t_verif = verifier_bronze(t_archiver_batch, t_api)
+    fin(t_verif)
 
 
 pipeline_projet()
