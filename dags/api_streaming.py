@@ -158,8 +158,11 @@ def api_streaming():
         debut = context["dag_run"].start_date
         alerte = ol.construire_alerte(DAG_ID, context["run_id"], debut, params=dict(context["params"]))
         journaliser(log, "alerte echec pipeline", logging.ERROR, **alerte)
+        envoi = ol.envoyer_vers_n8n(alerte)
+        journaliser(log, "envoi alerte n8n", logging.INFO if envoi["envoye"] else logging.WARNING,
+                    run_id=context["run_id"], **envoi)
         ol.auditer_run(context["run_id"], DAG_ID, debut, ol.STATUT_ECHEC, None, alerte)
-        return alerte
+        return {**alerte, "n8n": envoi}
 
     @task(trigger_rule=TriggerRule.ALL_DONE, retries=0)
     def nettoyer() -> dict:

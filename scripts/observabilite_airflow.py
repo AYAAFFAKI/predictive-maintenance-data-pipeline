@@ -43,9 +43,12 @@ def ajouter_observabilite(taches_finales, seuil_duree_s: int = 600, audit: bool 
         dag_id, debut = context["dag"].dag_id, context["dag_run"].start_date
         alerte = ol.construire_alerte(dag_id, context["run_id"], debut)
         journaliser(log, "alerte echec pipeline", logging.ERROR, **alerte)
+        envoi = ol.envoyer_vers_n8n(alerte)
+        journaliser(log, "envoi alerte n8n", logging.INFO if envoi["envoye"] else logging.WARNING,
+                    dag_id=dag_id, run_id=context["run_id"], **envoi)
         if audit:
             ol.auditer_run(context["run_id"], dag_id, debut, ol.STATUT_ECHEC, None, alerte)
-        return alerte
+        return {**alerte, "n8n": envoi}
 
     alerte = alerter_echec()
     suivants = [alerte] + ([controle_sla_et_audit()] if audit else [])

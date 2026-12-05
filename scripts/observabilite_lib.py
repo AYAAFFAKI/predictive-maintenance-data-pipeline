@@ -7,10 +7,14 @@ DataOps - Phase 5 : observabilité (audit, SLA, nettoyage, alerte), sans dépend
              configurables : durée du run et fraîcheur du flux (âge du dernier checkpoint).
              Un dépassement de SLA n'est pas un échec : le statut devient `succes_hors_sla`.
 - Nettoyage: suppression des fichiers temporaires orphelins laissés par un crash en pleine écriture.
-- Alerte   : construit le message d'échec (journal JSON). L'envoi vers n8n est ajouté en Phase 6.
+- Alerte   : construit le message d'échec (journal JSON) et l'envoie à n8n par webhook (Phase 6b).
+             L'envoi ne fait jamais échouer la tâche : si n8n est arrêté, on journalise et on continue.
 """
 
+import json
 import os
+import urllib.error
+import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -21,6 +25,10 @@ from scripts.dataops_lib import FLUX_ID_STREAM, creer_tables_dataops, maintenant
 STATUT_SUCCES = "succes"
 STATUT_HORS_SLA = "succes_hors_sla"
 STATUT_ECHEC = "echec"
+
+# Adresse du webhook n8n (URL de production : le workflow doit être publié).
+# Surchargeable par la variable d'environnement N8N_WEBHOOK_URL_ALERTE ; vide = envoi désactivé.
+URL_N8N_ALERTE_DEFAUT = "http://n8n:5678/webhook/alerte-pipeline"
 
 
 def _en_datetime(valeur) -> datetime:
@@ -109,6 +117,24 @@ def nettoyer_temporaires(dossiers, age_min_s: float = 600, maintenant: float | N
 # ------------------------------------------------------------------------------
 # Alerte
 # ------------------------------------------------------------------------------
+def envoyer_vers_n8n(payload: dict, url: str | None = None, timeout_s: float = 5.0) -> dict:
+    """POST JSON vers le webhook n8n. Ne lève jamais d'exception : retourne le résultat de l'envoi."""
+    cible = os.environ.get("N8N_WEBHOOK_URL_ALERTE", URL_N8N_ALERTE_DEFAUT) if url is None else url
+    if not cible:
+        return {"envoye": False, "raison": "desactive"}
+    try:  # la construction de la requête peut aussi lever (URL mal formée) : tout est dans le try
+        requete = urllib.request.Request(
+            cible, data=json.dumps(payload, ensure_ascii=False, default=str).encode("utf-8"),
+            headers={"Content-Type": "application/json; charset=utf-8"}, method="POST",
+        )
+        with urllib.request.urlopen(requete, timeout=timeout_s) as reponse:
+            return {"envoye": 200 <= reponse.status < 300, "statut_http": reponse.status, "url": cible}
+    except urllib.error.HTTPError as exc:  # 404 : workflow non publié (URL de test ou workflow inactif)
+        return {"envoye": False, "statut_http": exc.code, "erreur": f"HTTP {exc.code}", "url": cible}
+    except (urllib.error.URLError, OSError, ValueError) as exc:
+        return {"envoye": False, "erreur": str(exc)[:200], "url": cible}
+
+
 def construire_alerte(dag_id: str, run_id: str, debut=None, **infos) -> dict:
     """Message d'alerte d'échec (sera envoyé à n8n en Phase 6)."""
     return {
