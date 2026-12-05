@@ -355,5 +355,30 @@ services:
       start_period: 5s
     restart: always
 
+  # DataOps Phase 6a : n8n (alertes). Editeur : http://localhost:5678
+  # Depuis Airflow (réseau compose), n8n est joignable sur http://n8n:5678
+  n8n:
+    image: n8nio/n8n:stable
+    ports:
+      - "127.0.0.1:5678:5678"
+    environment:
+      N8N_HOST: localhost
+      N8N_PORT: 5678
+      N8N_PROTOCOL: http
+      N8N_SECURE_COOKIE: 'false'
+      N8N_DIAGNOSTICS_ENABLED: 'false'
+      GENERIC_TIMEZONE: ${GENERIC_TIMEZONE:-UTC}
+      TZ: ${GENERIC_TIMEZONE:-UTC}
+    volumes:
+      - n8n-data:/home/node/.n8n
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q --spider http://localhost:5678/healthz || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    restart: always
+
 volumes:
   postgres-db-volume:
+  n8n-data:
