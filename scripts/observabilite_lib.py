@@ -143,3 +143,76 @@ def construire_alerte(dag_id: str, run_id: str, debut=None, **infos) -> dict:
         "duree_s": None if debut is None else round(duree_depuis(debut), 2),
         **infos,
     }
+
+# ------------------------------------------------------------------------------
+# Alertes machine (Phase 6d) : gold_alertes ACTIVE -> n8n, sans doublon
+# ------------------------------------------------------------------------------
+# Variable d'environnement : N8N_WEBHOOK_URL_ALERTE_MACHINE ; vide = envoi désactivé.
+URL_N8N_ALERTE_MACHINE_DEFAUT = "http://n8n:5678/webhook/alerte-machine"
+MAX_ALERTES_MESSAGE = 10
+_CHAMPS_MESSAGE = ("alerte_id", "machine_id", "nom_machine", "atelier", "date_mesure",
+                   "motifs_risque", "nombre_risques")
+
+
+def creer_table_alertes_envoyees(cx) -> None:
+    cx.execute(
+        "CREATE TABLE IF NOT EXISTS alertes_envoyees ("
+        "alerte_id TEXT PRIMARY KEY, date_envoi TEXT NOT NULL)"
+    )
+
+
+def _table_existe(cx, nom: str) -> bool:
+    return cx.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (nom,)
+    ).fetchone() is not None
+
+
+def construire_alerte_machines(alertes: list[dict], maximum: int = MAX_ALERTES_MESSAGE) -> dict:
+    """Payload groupé : au plus `maximum` alertes détaillées, le reste est compté dans `autres`."""
+    return {
+        "type": "alerte_machine", "severite": "WARNING", "date_alerte": maintenant_utc(),
+        "nombre": len(alertes),
+        "alertes": [{k: a.get(k) for k in _CHAMPS_MESSAGE} for a in alertes[:maximum]],
+        "autres": max(len(alertes) - maximum, 0),
+    }
+
+
+def notifier_alertes_machines(chemin_bd=CHEMIN_BD_DEFAUT, url: str | None = None,
+                              maximum: int = MAX_ALERTES_MESSAGE) -> dict:
+    """Envoie à n8n les alertes ACTIVE jamais notifiées (1er passage = baseline silencieux)."""
+    cible = (os.environ.get("N8N_WEBHOOK_URL_ALERTE_MACHINE", URL_N8N_ALERTE_MACHINE_DEFAUT)
+             if url is None else url)
+    cx = ouvrir_connexion(chemin_bd)
+    try:
+        if not _table_existe(cx, "gold_alertes"):
+            return {"statut": "sans_table_gold", "nombre": 0, "envoye": False}
+        premiere_fois = not _table_existe(cx, "alertes_envoyees")
+        creer_table_alertes_envoyees(cx)
+        lignes = cx.execute(
+            "SELECT * FROM gold_alertes WHERE etat_alerte = 'ACTIVE' "
+            "AND alerte_id NOT IN (SELECT alerte_id FROM alertes_envoyees) "
+            "ORDER BY date_mesure, alerte_id"
+        ).fetchall()
+        nouvelles = [dict(r) for r in lignes]
+
+        def _marquer() -> None:
+            horodatage = maintenant_utc()
+            cx.executemany(
+                "INSERT OR IGNORE INTO alertes_envoyees (alerte_id, date_envoi) VALUES (?, ?)",
+                [(a["alerte_id"], horodatage) for a in nouvelles],
+            )
+            cx.commit()
+
+        if premiere_fois:  # baseline : l'historique existant n'est pas une « nouvelle » alerte
+            _marquer()
+            return {"statut": "baseline", "nombre": len(nouvelles), "envoye": False}
+        if not nouvelles:
+            return {"statut": "rien_a_envoyer", "nombre": 0, "envoye": False}
+
+        envoi = envoyer_vers_n8n(construire_alerte_machines(nouvelles, maximum), url=cible)
+        if envoi["envoye"]:  # on ne marque qu'après un envoi réussi : sinon réessai au prochain run
+            _marquer()
+        return {"statut": "envoye" if envoi["envoye"] else "echec_envoi",
+                "nombre": len(nouvelles), **envoi}
+    finally:
+        cx.close()

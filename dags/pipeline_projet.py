@@ -732,6 +732,17 @@ def pipeline_projet():
         print(message)
         return message
 
+    @task(retries=0)
+    def notifier_alertes_machine() -> dict:
+        """DataOps Phase 6d : envoie à n8n les alertes machine ACTIVE jamais notifiées."""
+        import logging
+
+        from scripts.observabilite_lib import notifier_alertes_machines
+
+        resultat = notifier_alertes_machines()
+        logging.getLogger("airflow.task").info("notification alertes machine : %s", resultat)
+        return resultat
+
     # Graphe de dépendances Phase 2 + Phase 3 + Phase 4 :
     t_debut = debut()
     t_depot = deposer_sources_landing()
@@ -774,8 +785,12 @@ def pipeline_projet():
     t_fin = fin(t_bilan)
     t_gold_verif >> t_fin
 
+    # DataOps Phase 6d : branche à part après la vérification Gold (lecture seule du Gold)
+    t_notif = notifier_alertes_machine()
+    t_gold_verif >> t_notif
+
     # DataOps Phase 5 : alerte d'échec (ONE_FAILED) + contrôle SLA/audit (NONE_FAILED_MIN_ONE_SUCCESS)
-    ajouter_observabilite([t_fin, t_bilan], seuil_duree_s=900)
+    ajouter_observabilite([t_fin, t_bilan, t_notif], seuil_duree_s=900)
 
 
 pipeline_projet()
