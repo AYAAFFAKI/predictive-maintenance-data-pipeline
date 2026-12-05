@@ -8,6 +8,7 @@ DataOps - Phase 3 : DAG `gestion_incidents` (crash simulé et reprise depuis le 
 - La tâche en panne n'a PAS de retry (retries=0) : on veut voir l'incident puis la reprise.
 - `reprendre_apres_panne` s'exécute malgré l'échec amont (TriggerRule.ALL_DONE) et ne traite que
   les lots absents du checkpoint.
+- `verifier_et_rapport` écrit aussi la ligne d'audit (`pipeline_runs`) et un événement JSON.
 - `verifier_et_rapport` prouve par les chiffres : aucun lot perdu, aucun doublon, SHA-256 cohérents,
   et écrit data/output/rapport_incident.json (état avant / après).
 
@@ -20,6 +21,10 @@ from airflow.sdk import Param, dag, task
 from airflow.task.trigger_rule import TriggerRule
 
 from scripts import incident_lib as il
+from scripts import observabilite_lib as ol
+from scripts.dataops_lib import journaliser, obtenir_logger
+
+log = obtenir_logger("gestion_incidents")
 
 
 @dag(
@@ -78,6 +83,12 @@ def gestion_incidents():
         }
         chemin = il.ecrire_rapport(rapport)
         print(f"[INCIDENT] rapport : {chemin}\n[INCIDENT] verification : {verification}")
+        statut = ol.STATUT_SUCCES if verification["ok"] else ol.STATUT_ECHEC
+        ol.auditer_run(context["run_id"], "gestion_incidents", context["dag_run"].start_date, statut,
+                       apres["nb_lignes_checkpoint"], {"avant": avant, "apres": apres, "verification": verification})
+        journaliser(log, "rapport incident", run_id=context["run_id"], statut=statut,
+                    nb_lots_repris=reprise["nb_lots_repris"], nb_lignes_checkpoint=apres["nb_lignes_checkpoint"],
+                    anomalies=verification["anomalies"])
         if not verification["ok"]:
             raise RuntimeError(f"Incohérences après reprise : {verification['anomalies']}")
         return rapport

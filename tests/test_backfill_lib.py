@@ -135,3 +135,13 @@ def test_audit_succes_et_echec(bd):
     lignes = {r["run_id"]: (r["statut"], r["nb_lignes"]) for r in cx.execute("SELECT * FROM pipeline_runs")}
     cx.close()
     assert lignes == {"r1": ("succes", 5), "r2": ("echec", None)}
+
+
+def test_audit_sla_depasse_donne_succes_hors_sla(bd):
+    # seuil négatif : toujours dépassé, même si l'horloge est grossière (Windows : ~15 ms, durée mesurée = 0.0)
+    r = bl.executer_et_auditer("s1", "d", lambda: {"nb_lignes": 1}, bd, seuil_duree_s=-1)
+    bl.executer_et_auditer("s2", "d", lambda: {"nb_lignes": 1}, bd, seuil_duree_s=60)
+    cx = ouvrir_connexion(bd)
+    statuts = {x["run_id"]: x["statut"] for x in cx.execute("SELECT run_id, statut FROM pipeline_runs")}
+    cx.close()
+    assert statuts == {"s1": "succes_hors_sla", "s2": "succes"} and r["sla"]["respecte"] is False

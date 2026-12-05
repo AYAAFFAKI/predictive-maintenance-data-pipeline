@@ -24,6 +24,7 @@ from airflow.sdk import Param, dag, task
 from airflow.task.trigger_rule import TriggerRule
 
 from scripts import backfill_lib as bl
+from scripts.observabilite_airflow import ajouter_observabilite
 
 SCENARIOS = ["backfill_dates", "backfill_manquants", "reprocess_categorie", "reprocess_fichier"]
 CATEGORIES = ["schema_drift", "syntaxe_json", "type_invalide", "valeurs_manquantes",
@@ -54,6 +55,8 @@ def _leger(resultat: dict) -> dict:
                           description="backfill_dates : dernière date incluse"),
         "categorie": Param("schema_drift", type="string", enum=CATEGORIES,
                            description="reprocess_categorie : catégorie d'erreur à revalider"),
+        "sla_duree_s": Param(120, type="integer", minimum=1, maximum=3600,
+                             description="SLA : durée maximale de l'exécution (s) ; au-delà : succes_hors_sla"),
         "nom_fichier": Param(None, type=["null", "string"],
                              description="reprocess_fichier : nom exact ou joker (ex. *.csv)"),
         "sha256": Param(None, type=["null", "string"],
@@ -75,7 +78,7 @@ def backfill_reprocess():
         res = bl.executer_et_auditer(
             context["run_id"], "backfill_reprocess",
             lambda: bl.recalculer_plage(p["date_debut"], p["date_fin"]),
-            chemin_bilan=bl.CHEMIN_BILAN_BACKFILL,
+            chemin_bilan=bl.CHEMIN_BILAN_BACKFILL, seuil_duree_s=context["params"]["sla_duree_s"],
         )
         print(f"[BACKFILL] {res['date_debut']} -> {res['date_fin']} | avant={res['avant']} | apres={res['apres']}")
         return _leger(res)
@@ -84,7 +87,7 @@ def backfill_reprocess():
     def backfill_manquants(**context) -> dict:
         res = bl.executer_et_auditer(
             context["run_id"], "backfill_reprocess", bl.recalculer_jours_manquants,
-            chemin_bilan=bl.CHEMIN_BILAN_BACKFILL,
+            chemin_bilan=bl.CHEMIN_BILAN_BACKFILL, seuil_duree_s=context["params"]["sla_duree_s"],
         )
         print(f"[BACKFILL] {res['nb_jours_manquants']} jour(s) manquant(s) | avant={res['avant']} | apres={res['apres']}")
         return _leger(res)
@@ -95,7 +98,7 @@ def backfill_reprocess():
         res = bl.executer_et_auditer(
             context["run_id"], "backfill_reprocess",
             lambda: bl.retraiter_quarantaine(categorie=categorie, scenario="reprocess_categorie"),
-            chemin_bilan=bl.CHEMIN_BILAN_REPROCESSING,
+            chemin_bilan=bl.CHEMIN_BILAN_REPROCESSING, seuil_duree_s=context["params"]["sla_duree_s"],
         )
         print(f"[REPROCESS] categorie={categorie} | selectionnes={res['nb_selectionnes']} | "
               f"devenus valides={res['devenu_valide']} | toujours invalides={res['toujours_invalide']}")
@@ -108,7 +111,7 @@ def backfill_reprocess():
             context["run_id"], "backfill_reprocess",
             lambda: bl.retraiter_quarantaine(nom_fichier=p["nom_fichier"], sha256=p["sha256"],
                                              scenario="reprocess_fichier"),
-            chemin_bilan=bl.CHEMIN_BILAN_REPROCESSING,
+            chemin_bilan=bl.CHEMIN_BILAN_REPROCESSING, seuil_duree_s=context["params"]["sla_duree_s"],
         )
         print(f"[REPROCESS] nom={p['nom_fichier']} sha256={p['sha256']} | selectionnes={res['nb_selectionnes']} | "
               f"devenus valides={res['devenu_valide']} | toujours invalides={res['toujours_invalide']}")
@@ -124,7 +127,9 @@ def backfill_reprocess():
     branche = choisir_scenario()
     taches = [backfill_dates(), backfill_manquants(), reprocess_categorie(), reprocess_fichier()]
     branche >> taches
-    taches >> fin()
+    t_fin = fin()
+    taches >> t_fin
+    ajouter_observabilite([t_fin], audit=False)  # l'audit et le SLA sont écrits par executer_et_auditer
 
 
 @dag(
@@ -135,6 +140,8 @@ def backfill_reprocess():
     catchup=False,
     max_active_runs=1,
     is_paused_upon_creation=True,
+    params={"sla_duree_s": Param(300, type="integer", minimum=1, maximum=3600,
+                                 description="SLA : durée maximale d'un run (s) ; au-delà : succes_hors_sla")},
     dagrun_timeout=timedelta(minutes=10),
     default_args={"execution_timeout": timedelta(minutes=5)},
     tags=["maintenance", "dataops", "planification", "gold"],
@@ -145,11 +152,12 @@ def planification_stats():
     def recalculer_manquants(**context) -> dict:
         res = bl.executer_et_auditer(
             context["run_id"], "planification_stats", bl.recalculer_jours_manquants,
+            seuil_duree_s=context["params"]["sla_duree_s"],
         )
         print(f"[PLANIF] {res['nb_jours_manquants']} jour(s) rattrapé(s) | gold={res['apres']}")
         return _leger(res)
 
-    recalculer_manquants()
+    ajouter_observabilite([recalculer_manquants()], audit=False)
 
 
 backfill_reprocess()

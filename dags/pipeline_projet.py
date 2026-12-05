@@ -35,6 +35,7 @@ from scripts.detection_anomalies import (
     CHEMIN_SILVER_ENRICHI_CSV_DEFAUT,
     enrichir_et_verifier_vue_sql,
 )
+from scripts.observabilite_airflow import ajouter_observabilite
 from scripts.ingestion_api import ingerer_api
 from scripts.ingestion_batch import (
     COLONNES_ATTENDUES,
@@ -770,7 +771,11 @@ def pipeline_projet():
     t_gold_qualite = produire_qualite_gold(t_bilan)
     t_gold_export = exporter_gold(t_gold_qualite)
     t_gold_verif = verifier_gold(t_gold_export)
-    t_gold_verif >> fin(t_bilan)
+    t_fin = fin(t_bilan)
+    t_gold_verif >> t_fin
+
+    # DataOps Phase 5 : alerte d'échec (ONE_FAILED) + contrôle SLA/audit (NONE_FAILED_MIN_ONE_SUCCESS)
+    ajouter_observabilite([t_fin, t_bilan], seuil_duree_s=900)
 
 
 pipeline_projet()

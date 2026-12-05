@@ -308,8 +308,11 @@ def enregistrer_run(chemin_bd, run_id: str, dag_id: str, date_debut: str, statut
 
 
 def executer_et_auditer(run_id: str, dag_id: str, fonction, chemin_bd=CHEMIN_BD_DEFAUT,
-                        chemin_bilan: Path | None = None) -> dict:
-    """Exécute `fonction()`, écrit une ligne d'audit (succès ou échec) et le bilan JSON."""
+                        chemin_bilan: Path | None = None, seuil_duree_s: float | None = None) -> dict:
+    """Exécute `fonction()`, écrit une ligne d'audit (succès, succes_hors_sla ou échec) et le bilan JSON.
+
+    seuil_duree_s : SLA de durée ; un dépassement ne fait pas échouer, il donne `succes_hors_sla`.
+    """
     debut, t0 = maintenant_utc(), time.monotonic()
     try:
         resultat = fonction()
@@ -317,8 +320,14 @@ def executer_et_auditer(run_id: str, dag_id: str, fonction, chemin_bd=CHEMIN_BD_
         enregistrer_run(chemin_bd, run_id, dag_id, debut, "echec", time.monotonic() - t0, None,
                         {"erreur": str(exc)})
         raise
-    enregistrer_run(chemin_bd, run_id, dag_id, debut, "succes", time.monotonic() - t0,
-                    resultat.get("nb_lignes"), {k: v for k, v in resultat.items() if k != "resultats"})
+    duree = time.monotonic() - t0
+    hors_sla = seuil_duree_s is not None and duree > seuil_duree_s
+    details = {k: v for k, v in resultat.items() if k != "resultats"}
+    if seuil_duree_s is not None:
+        details["sla"] = {"respecte": not hors_sla, "duree_s": round(duree, 2), "seuil_duree_s": seuil_duree_s}
+        resultat["sla"] = details["sla"]
+    enregistrer_run(chemin_bd, run_id, dag_id, debut, "succes_hors_sla" if hors_sla else "succes", duree,
+                    resultat.get("nb_lignes"), details)
     if chemin_bilan:
         ecrire_json_atomique(chemin_bilan, {"run_id": run_id, "dag_id": dag_id, **resultat})
     return resultat

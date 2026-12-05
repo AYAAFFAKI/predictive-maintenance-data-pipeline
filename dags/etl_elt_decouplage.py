@@ -10,6 +10,7 @@ from datetime import datetime, timezone
 
 from airflow.sdk import dag, task
 
+from scripts.observabilite_airflow import ajouter_observabilite
 from scripts.comparaison_etl_elt import (
     CHEMIN_COMPARAISON_CSV_DEFAUT,
     CHEMIN_COMPARAISON_JSON_DEFAUT,
@@ -209,7 +210,10 @@ def etl_elt_decouplage():
 
     t_comp = comparer_resultats(t_tr_elt)
     t_exp = exporter_bilan(t_comp)
-    fin(t_exp)
+    t_fin = fin(t_exp)
+
+    # DataOps Phase 5 : alerte d'échec (ONE_FAILED) + contrôle SLA/audit (NONE_FAILED_MIN_ONE_SUCCESS)
+    ajouter_observabilite([t_fin], seuil_duree_s=300)
 
 
 etl_elt_decouplage()
