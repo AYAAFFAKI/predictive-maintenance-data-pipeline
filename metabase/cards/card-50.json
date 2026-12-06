@@ -1,0 +1,21 @@
+{
+    "id_origine":  50,
+    "name":  "Tendance mensuelle du taux de risque",
+    "display":  "line",
+    "sql":  "SELECT\n  strftime(\u0027%Y-%m\u0027, date_jour) AS mois,\n  ROUND(100.0 * SUM(nb_releves_a_surveiller) / SUM(nb_releves), 2) AS taux_risque_pct\nFROM gold_stats_journalieres\nGROUP BY mois\nORDER BY mois;",
+    "visualization_settings":  {
+                                   "graph.x_axis.scale":  "ordinal",
+                                   "graph.dimensions":  [
+                                                            "mois"
+                                                        ],
+                                   "timeline.selected_timeline_ids":  [
+
+                                                                      ],
+                                   "timeline.excluded_timeline_event_ids":  [
+
+                                                                            ],
+                                   "graph.metrics":  [
+                                                         "taux_risque_pct"
+                                                     ]
+                               }
+}

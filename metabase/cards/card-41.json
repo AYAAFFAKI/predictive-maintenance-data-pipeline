@@ -1,0 +1,11 @@
+{
+    "id_origine":  41,
+    "name":  "Resume par DAG",
+    "display":  "table",
+    "sql":  "SELECT dag_id,\n       COUNT(*) AS nb_runs,\n       SUM(statut = \u0027echec\u0027) AS nb_echecs,\n       ROUND(100.0 * SUM(statut = \u0027succes\u0027) / COUNT(*), 1) AS taux_succes_pct,\n       ROUND(AVG(duree_s), 1) AS duree_moyenne_s,\n       ROUND(MAX(duree_s), 1) AS duree_max_s\nFROM pipeline_runs\nGROUP BY dag_id\nORDER BY nb_runs DESC",
+    "visualization_settings":  {
+                                   "table.pivot":  false,
+                                   "table.pivot_column":  "nb_echecs",
+                                   "table.cell_column":  "nb_runs"
+                               }
+}

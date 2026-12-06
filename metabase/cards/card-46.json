@@ -1,0 +1,12 @@
+{
+    "id_origine":  46,
+    "name":  "Alertes par type de risque",
+    "display":  "pie",
+    "sql":  "SELECT \u0027Thermique\u0027 AS type_risque, SUM(risque_thermique) AS nb_alertes\nFROM gold_alertes WHERE etat_alerte = \u0027ACTIVE\u0027\nUNION ALL\nSELECT \u0027Puissance\u0027, SUM(risque_puissance)\nFROM gold_alertes WHERE etat_alerte = \u0027ACTIVE\u0027\nUNION ALL\nSELECT \u0027Surcharge\u0027, SUM(risque_surcharge)\nFROM gold_alertes WHERE etat_alerte = \u0027ACTIVE\u0027\nUNION ALL\nSELECT \u0027Usure\u0027, SUM(risque_usure)\nFROM gold_alertes WHERE etat_alerte = \u0027ACTIVE\u0027;",
+    "visualization_settings":  {
+                                   "pie.metric":  "nb_alertes",
+                                   "pie.dimension":  [
+                                                         "type_risque"
+                                                     ]
+                               }
+}

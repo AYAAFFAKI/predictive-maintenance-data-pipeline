@@ -1,0 +1,21 @@
+{
+    "id_origine":  49,
+    "name":  "Tendance quotidienne du taux de risque",
+    "display":  "line",
+    "sql":  "SELECT\n  date(date_jour) AS jour,\n  nb_releves,\n  nb_releves_a_surveiller,\n  taux_releves_a_risque_pct\nFROM gold_stats_journalieres\nORDER BY jour;",
+    "visualization_settings":  {
+                                   "graph.dimensions":  [
+                                                            "jour"
+                                                        ],
+                                   "graph.x_axis.scale":  "timeseries",
+                                   "timeline.selected_timeline_ids":  [
+
+                                                                      ],
+                                   "timeline.excluded_timeline_event_ids":  [
+
+                                                                            ],
+                                   "graph.metrics":  [
+                                                         "taux_releves_a_risque_pct"
+                                                     ]
+                               }
+}

@@ -1,0 +1,21 @@
+{
+    "id_origine":  48,
+    "name":  "Taux de risque par type de produit",
+    "display":  "bar",
+    "sql":  "SELECT\n  type_produit,\n  nb_releves,\n  nb_releves_a_surveiller,\n  taux_releves_a_risque_pct\nFROM gold_sante_par_type\nORDER BY type_produit;",
+    "visualization_settings":  {
+                                   "graph.dimensions":  [
+                                                            "type_produit"
+                                                        ],
+                                   "graph.x_axis.scale":  "ordinal",
+                                   "timeline.selected_timeline_ids":  [
+
+                                                                      ],
+                                   "timeline.excluded_timeline_event_ids":  [
+
+                                                                            ],
+                                   "graph.metrics":  [
+                                                         "taux_releves_a_risque_pct"
+                                                     ]
+                               }
+}

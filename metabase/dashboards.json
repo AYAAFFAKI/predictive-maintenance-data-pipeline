@@ -1,0 +1,160 @@
+[
+    {
+        "id_origine":  2,
+        "name":  "Sante du pipeline",
+        "cards":  [
+                      {
+                          "card_id":  40,
+                          "row":  0,
+                          "col":  0,
+                          "size_x":  12,
+                          "size_y":  8,
+                          "visualization_settings":  {
+
+                                                     }
+                      },
+                      {
+                          "card_id":  41,
+                          "row":  0,
+                          "col":  12,
+                          "size_x":  12,
+                          "size_y":  8,
+                          "visualization_settings":  {
+
+                                                     }
+                      },
+                      {
+                          "card_id":  42,
+                          "row":  8,
+                          "col":  0,
+                          "size_x":  12,
+                          "size_y":  9,
+                          "visualization_settings":  {
+
+                                                     }
+                      },
+                      {
+                          "card_id":  43,
+                          "row":  8,
+                          "col":  12,
+                          "size_x":  12,
+                          "size_y":  9,
+                          "visualization_settings":  {
+
+                                                     }
+                      }
+                  ]
+    },
+    {
+        "id_origine":  3,
+        "name":  "Surveillance des machines",
+        "cards":  [
+                      {
+                          "card_id":  47,
+                          "row":  0,
+                          "col":  0,
+                          "size_x":  12,
+                          "size_y":  9,
+                          "visualization_settings":  {
+
+                                                     }
+                      },
+                      {
+                          "card_id":  46,
+                          "row":  0,
+                          "col":  12,
+                          "size_x":  12,
+                          "size_y":  9,
+                          "visualization_settings":  {
+
+                                                     }
+                      },
+                      {
+                          "card_id":  50,
+                          "row":  9,
+                          "col":  0,
+                          "size_x":  14,
+                          "size_y":  6,
+                          "visualization_settings":  {
+
+                                                     }
+                      },
+                      {
+                          "card_id":  49,
+                          "row":  15,
+                          "col":  0,
+                          "size_x":  24,
+                          "size_y":  6,
+                          "visualization_settings":  {
+
+                                                     }
+                      },
+                      {
+                          "card_id":  48,
+                          "row":  9,
+                          "col":  14,
+                          "size_x":  10,
+                          "size_y":  6,
+                          "visualization_settings":  {
+
+                                                     }
+                      },
+                      {
+                          "card_id":  45,
+                          "row":  21,
+                          "col":  0,
+                          "size_x":  14,
+                          "size_y":  6,
+                          "visualization_settings":  {
+
+                                                     }
+                      },
+                      {
+                          "card_id":  44,
+                          "row":  21,
+                          "col":  14,
+                          "size_x":  10,
+                          "size_y":  6,
+                          "visualization_settings":  {
+
+                                                     }
+                      }
+                  ]
+    },
+    {
+        "id_origine":  4,
+        "name":  "Qualite des donnees",
+        "cards":  [
+                      {
+                          "card_id":  51,
+                          "row":  0,
+                          "col":  0,
+                          "size_x":  7,
+                          "size_y":  7,
+                          "visualization_settings":  {
+
+                                                     }
+                      },
+                      {
+                          "card_id":  52,
+                          "row":  0,
+                          "col":  7,
+                          "size_x":  17,
+                          "size_y":  7,
+                          "visualization_settings":  {
+
+                                                     }
+                      },
+                      {
+                          "card_id":  53,
+                          "row":  7,
+                          "col":  0,
+                          "size_x":  24,
+                          "size_y":  9,
+                          "visualization_settings":  {
+
+                                                     }
+                      }
+                  ]
+    }
+]

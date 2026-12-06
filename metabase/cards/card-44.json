@@ -1,0 +1,11 @@
+{
+    "id_origine":  44,
+    "name":  "Alertes actives et machines concernees",
+    "display":  "table",
+    "sql":  "SELECT\n  COUNT(*) AS nb_alertes_actives,\n  COUNT(DISTINCT machine_id) AS nb_machines_en_alerte\nFROM gold_alertes\nWHERE etat_alerte = \u0027ACTIVE\u0027;",
+    "visualization_settings":  {
+                                   "table.pivot":  false,
+                                   "table.pivot_column":  "nb_alertes_actives",
+                                   "table.cell_column":  "nb_machines_en_alerte"
+                               }
+}

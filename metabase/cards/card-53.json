@@ -1,0 +1,11 @@
+{
+    "id_origine":  53,
+    "name":  "Evolution des runs de qualite",
+    "display":  "table",
+    "sql":  "SELECT\n  datetime(date_execution) AS execution,\n  nb_releves_acceptes,\n  nb_releves_inseres,\n  nb_releves_mis_a_jour,\n  nb_releves_arrives_en_retard,\n  nb_doublons\nFROM gold_qualite\nORDER BY execution;",
+    "visualization_settings":  {
+                                   "table.pivot":  false,
+                                   "table.pivot_column":  "nb_releves_acceptes",
+                                   "table.cell_column":  "nb_releves_inseres"
+                               }
+}
