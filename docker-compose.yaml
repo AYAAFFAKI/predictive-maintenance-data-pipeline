@@ -358,7 +358,7 @@ services:
   # DataOps Phase 6a : n8n (alertes). Editeur : http://localhost:5678
   # Depuis Airflow (réseau compose), n8n est joignable sur http://n8n:5678
   n8n:
-    image: n8nio/n8n:stable
+    image: n8nio/n8n:3.4.4
     ports:
       - "127.0.0.1:5678:5678"
     environment:
@@ -383,7 +383,7 @@ services:
   # DataOps : import automatique (credential SMTP + workflows) dans n8n, une seule fois.
   # Meme volume que n8n : les imports vont dans la base utilisee par le serveur.
   n8n-init:
-    image: n8nio/n8n:stable
+    image: n8nio/n8n:3.4.4
     depends_on:
       n8n:
         condition: service_healthy
@@ -400,7 +400,7 @@ services:
         n8n publish:workflow --id=Xz3HXsO08StSCci2
     restart: "no"
   mailpit:
-    image: axllent/mailpit:latest
+    image: axllent/mailpit:v1.34.1
     ports:
       - "127.0.0.1:8025:8025"
     restart: unless-stopped
@@ -408,7 +408,7 @@ services:
   # DataOps Phase 6e : Metabase (tableaux de bord). Interface : http://localhost:3000
   # La base projet.db est montee en LECTURE SEULE (:ro) : Metabase ne peut rien modifier.
   metabase:
-    image: metabase/metabase:latest
+    image: metabase/metabase:v0.65.8.2
     ports:
       - "127.0.0.1:3000:3000"
     environment:
