@@ -339,6 +339,41 @@ services:
       airflow-init:
         condition: service_completed_successfully
 
+  # Premier remplissage : lance pipeline_projet et attend sa fin, pour que
+  # data/db/projet.db et les tables Gold existent avant l'initialisation de Metabase.
+  airflow-bootstrap:
+    <<: *airflow-common
+    entrypoint: /bin/bash
+    command:
+      - -c
+      - |
+        for i in $$(seq 1 30); do
+          airflow dags unpause pipeline_projet && break
+          echo "DAG pas encore charge, nouvel essai dans 10 s ($$i/30)"
+          sleep 10
+        done
+        airflow dags trigger pipeline_projet
+        for i in $$(seq 1 120); do
+          if [ "$$(airflow dags list-runs pipeline_projet --state success -o json | tr -d ' \n')" != "[]" ]; then
+            echo "pipeline_projet termine avec succes"
+            exit 0
+          fi
+          if [ "$$(airflow dags list-runs pipeline_projet --state failed -o json | tr -d ' \n')" != "[]" ]; then
+            echo "pipeline_projet a echoue"
+            exit 1
+          fi
+          sleep 10
+        done
+        echo "delai depasse"
+        exit 1
+    depends_on:
+      airflow-apiserver:
+        condition: service_healthy
+      airflow-scheduler:
+        condition: service_healthy
+      airflow-dag-processor:
+        condition: service_healthy
+    restart: "no"
   mock-api:
     build: ./mock_api
     ports:
@@ -392,12 +427,17 @@ services:
       - ${AIRFLOW_PROJ_DIR:-.}/n8n:/import:ro
     entrypoint: ["/bin/sh", "-c"]
     command:
-      - >
-        n8n import:credentials --input=/import/credentials.json &&
-        n8n import:workflow --input=/import/alerte-pipeline.json &&
-        n8n import:workflow --input=/import/alerte-machine.json &&
-        n8n publish:workflow --id=xPTdnWzsd7UgcBTX &&
-        n8n publish:workflow --id=Xz3HXsO08StSCci2
+      - |
+        for i in 1 2 3 4 5; do
+          n8n import:credentials --input=/import/credentials.json &&
+          n8n import:workflow --input=/import/alerte-pipeline.json &&
+          n8n import:workflow --input=/import/alerte-machine.json &&
+          n8n publish:workflow --id=xPTdnWzsd7UgcBTX &&
+          n8n publish:workflow --id=Xz3HXsO08StSCci2 && exit 0
+          echo "tentative $$i echouee, nouvel essai dans 15 s"
+          sleep 15
+        done
+        exit 1
     restart: "no"
   mailpit:
     image: axllent/mailpit:v1.34.1
@@ -432,6 +472,8 @@ services:
     depends_on:
       metabase:
         condition: service_healthy
+      airflow-bootstrap:
+        condition: service_completed_successfully
     environment:
       METABASE_URL: http://metabase:3000
       METABASE_ADMIN_EMAIL: ${METABASE_ADMIN_EMAIL:-admin@example.com}
