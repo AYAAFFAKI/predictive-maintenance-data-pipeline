@@ -371,6 +371,7 @@ services:
       TZ: ${GENERIC_TIMEZONE:-UTC}
     volumes:
       - n8n-data:/home/node/.n8n
+      - ${AIRFLOW_PROJ_DIR:-.}/n8n:/import:ro
     healthcheck:
       test: ["CMD-SHELL", "wget -q --spider http://localhost:5678/healthz || exit 1"]
       interval: 15s
@@ -379,6 +380,25 @@ services:
       start_period: 30s
     restart: always
 
+  # DataOps : import automatique (credential SMTP + workflows) dans n8n, une seule fois.
+  # Meme volume que n8n : les imports vont dans la base utilisee par le serveur.
+  n8n-init:
+    image: n8nio/n8n:stable
+    depends_on:
+      n8n:
+        condition: service_healthy
+    volumes:
+      - n8n-data:/home/node/.n8n
+      - ${AIRFLOW_PROJ_DIR:-.}/n8n:/import:ro
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - >
+        n8n import:credentials --input=/import/credentials.json &&
+        n8n import:workflow --input=/import/alerte-pipeline.json &&
+        n8n import:workflow --input=/import/alerte-machine.json &&
+        n8n publish:workflow --id=xPTdnWzsd7UgcBTX &&
+        n8n publish:workflow --id=Xz3HXsO08StSCci2
+    restart: "no"
   mailpit:
     image: axllent/mailpit:latest
     ports:
