@@ -1,0 +1,126 @@
+[
+  {
+    "updatedAt": "2026-12-05T22:32:53.530Z",
+    "createdAt": "2026-12-05T22:26:51.728Z",
+    "id": "Xz3HXsO08StSCci2",
+    "name": "Alerte machine",
+    "description": null,
+    "active": true,
+    "isArchived": false,
+    "nodes": [
+      {
+        "parameters": {
+          "httpMethod": "POST",
+          "path": "alerte-machine",
+          "options": {}
+        },
+        "type": "n8n-nodes-base.webhook",
+        "typeVersion": 2.2,
+        "position": [
+          -416,
+          0
+        ],
+        "id": "bff2b830-8e0d-4b10-83dd-673c4059855e",
+        "name": "Webhook",
+        "webhookId": "2f6cfadd-fbf2-47aa-a7d4-f1fe52bb7f2c"
+      },
+      {
+        "parameters": {
+          "assignments": {
+            "assignments": [
+              {
+                "id": "2fc2e835-5959-4fbf-bd47-ec880eba88e6",
+                "name": "titre",
+                "value": "={{ $json.body.nombre }} nouvelle(s) alerte(s) machine",
+                "type": "string"
+              },
+              {
+                "id": "509e9548-abf3-4079-b5f2-de31d586aa15",
+                "name": "message",
+                "value": "={{ $json.body.alertes.map(a => \"- \" + a.machine_id + \" (\" + a.atelier + \") : \" + a.motifs_risque).join(\"\\n\") + ($json.body.autres > 0 ? \"\\n... et \" + $json.body.autres + \" autres\" : \"\") }}",
+                "type": "string"
+              }
+            ]
+          },
+          "options": {}
+        },
+        "type": "n8n-nodes-base.set",
+        "typeVersion": 3.5,
+        "position": [
+          -112,
+          0
+        ],
+        "id": "ef740c8d-f1d8-4c7e-a2e7-b691464464fe",
+        "name": "Edit Fields"
+      },
+      {
+        "parameters": {
+          "fromEmail": "airflow@local.test",
+          "toEmail": "equipe@local.test",
+          "subject": "={{ $json.titre }}",
+          "emailFormat": "text",
+          "text": "={{ $json.message }}",
+          "options": {}
+        },
+        "type": "n8n-nodes-base.emailSend",
+        "typeVersion": 2.1,
+        "position": [
+          128,
+          0
+        ],
+        "id": "58d8c556-f3d5-489d-8e44-fb77d2594677",
+        "name": "Send an Email",
+        "webhookId": "93b73ecc-3a82-4e11-871b-d49cdd2c1067",
+        "credentials": {
+          "smtp": {
+            "id": "zzp2Fqsri3P4VnWw",
+            "name": "SMTP account"
+          }
+        }
+      }
+    ],
+    "connections": {
+      "Webhook": {
+        "main": [
+          [
+            {
+              "node": "Edit Fields",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Edit Fields": {
+        "main": [
+          [
+            {
+              "node": "Send an Email",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      }
+    },
+    "settings": {
+      "executionOrder": "v1",
+      "binaryMode": "separate"
+    },
+    "staticData": null,
+    "meta": {
+      "templateCredsSetupCompleted": true
+    },
+    "nodeGroups": [],
+    "versionId": "3dff6878-d775-43d2-882a-ecec935ff809",
+    "activeVersionId": "3dff6878-d775-43d2-882a-ecec935ff809",
+    "versionCounter": 22,
+    "triggerCount": 1,
+    "sourceWorkflowId": null,
+    "tags": [],
+    "versionMetadata": {
+      "name": "alerte machine v1",
+      "description": ""
+    }
+  }
+]

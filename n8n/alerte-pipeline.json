@@ -1,0 +1,126 @@
+[
+  {
+    "updatedAt": "2026-12-06T00:17:05.855Z",
+    "createdAt": "2026-12-05T17:46:53.840Z",
+    "id": "xPTdnWzsd7UgcBTX",
+    "name": "Alerte pipeline",
+    "description": null,
+    "active": true,
+    "isArchived": false,
+    "nodes": [
+      {
+        "parameters": {
+          "httpMethod": "POST",
+          "path": "alerte-pipeline",
+          "options": {}
+        },
+        "type": "n8n-nodes-base.webhook",
+        "typeVersion": 2.2,
+        "position": [
+          0,
+          0
+        ],
+        "id": "8a363003-95c6-490e-9b62-d103d684e715",
+        "name": "Webhook",
+        "webhookId": "e2610bb5-b551-4ca5-ae76-7afe6e63008b"
+      },
+      {
+        "parameters": {
+          "assignments": {
+            "assignments": [
+              {
+                "id": "43445038-585a-45e0-9464-306732986450",
+                "name": "titre",
+                "value": "=Échec pipeline : {{ $json.body.dag_id }}",
+                "type": "string"
+              },
+              {
+                "id": "f5fb866b-3a97-4b33-be83-1617bf3c279c",
+                "name": "message",
+                "value": "=Échec du DAG {{ $json.body.dag_id }}\nRun : {{ $json.body.run_id }}\nDurée : {{ $json.body.duree_s }} s",
+                "type": "string"
+              }
+            ]
+          },
+          "options": {}
+        },
+        "type": "n8n-nodes-base.set",
+        "typeVersion": 3.5,
+        "position": [
+          224,
+          0
+        ],
+        "id": "a971435b-4d38-4c46-ad2b-2ea95bf666e9",
+        "name": "Edit Fields"
+      },
+      {
+        "parameters": {
+          "fromEmail": "airflow@local.test",
+          "toEmail": "equipe@local.test",
+          "subject": "={{ $json.titre }}",
+          "emailFormat": "text",
+          "text": "={{ $json.message }}",
+          "options": {}
+        },
+        "type": "n8n-nodes-base.emailSend",
+        "typeVersion": 2.1,
+        "position": [
+          448,
+          0
+        ],
+        "id": "95cd237e-ca29-407b-9d3e-55b5c00c9ec4",
+        "name": "Send an Email",
+        "webhookId": "6a114e92-252f-4633-9669-86fa71e89067",
+        "credentials": {
+          "smtp": {
+            "id": "zzp2Fqsri3P4VnWw",
+            "name": "SMTP account"
+          }
+        }
+      }
+    ],
+    "connections": {
+      "Webhook": {
+        "main": [
+          [
+            {
+              "node": "Edit Fields",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Edit Fields": {
+        "main": [
+          [
+            {
+              "node": "Send an Email",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      }
+    },
+    "settings": {
+      "executionOrder": "v1",
+      "binaryMode": "separate"
+    },
+    "staticData": null,
+    "meta": {
+      "templateCredsSetupCompleted": true
+    },
+    "nodeGroups": [],
+    "versionId": "8dab7c03-f5a4-47c2-9ed1-cdf8b04c8935",
+    "activeVersionId": "8dab7c03-f5a4-47c2-9ed1-cdf8b04c8935",
+    "versionCounter": 22,
+    "triggerCount": 1,
+    "sourceWorkflowId": null,
+    "tags": [],
+    "versionMetadata": {
+      "name": "Version 8dab7c03",
+      "description": ""
+    }
+  }
+]
