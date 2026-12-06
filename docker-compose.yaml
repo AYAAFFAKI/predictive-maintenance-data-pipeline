@@ -417,7 +417,29 @@ services:
     volumes:
       - metabase-data:/metabase-data
       - ${AIRFLOW_PROJ_DIR:-.}/data/db:/data/db:ro
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q --spider http://localhost:3000/api/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 60s
     restart: unless-stopped
+
+  # Initialisation unique de Metabase (compte admin, base, questions, tableaux de bord).
+  # Idempotent : relancer ne cree pas de doublons.
+  metabase-init:
+    image: python:3.12-slim
+    depends_on:
+      metabase:
+        condition: service_healthy
+    environment:
+      METABASE_URL: http://metabase:3000
+      METABASE_ADMIN_EMAIL: ${METABASE_ADMIN_EMAIL:-admin@example.com}
+      METABASE_ADMIN_PASSWORD: ${METABASE_ADMIN_PASSWORD:-Admin12345}
+    volumes:
+      - ${AIRFLOW_PROJ_DIR:-.}/metabase:/app:ro
+    command: ["python", "/app/setup_metabase.py"]
+    restart: "no"
 
 volumes:
   postgres-db-volume:
