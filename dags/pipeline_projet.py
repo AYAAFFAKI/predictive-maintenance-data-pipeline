@@ -790,7 +790,7 @@ def pipeline_projet():
     t_gold_verif >> t_notif
 
     # DataOps Phase 5 : alerte d'échec (ONE_FAILED) + contrôle SLA/audit (NONE_FAILED_MIN_ONE_SUCCESS)
-    ajouter_observabilite([t_fin, t_bilan, t_notif], seuil_duree_s=900)
+    ajouter_observabilite([t_fin, t_bilan, t_notif], seuil_duree_s=300)
 
 
 pipeline_projet()
