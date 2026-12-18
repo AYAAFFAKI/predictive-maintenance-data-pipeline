@@ -1,0 +1,14 @@
+{
+    "id_origine":  52,
+    "name":  "Erreurs de quarantaine par type",
+    "display":  "row",
+    "sql":  "WITH dernier AS (\n  SELECT * FROM gold_qualite\n  ORDER BY date_execution DESC\n  LIMIT 1\n)\nSELECT \u0027Schema drift\u0027 AS type_erreur, nb_erreurs_schema_drift AS nb_erreurs FROM dernier\nUNION ALL\nSELECT \u0027Syntaxe JSON\u0027, nb_erreurs_syntaxe_json FROM dernier\nUNION ALL\nSELECT \u0027Type\u0027, nb_erreurs_type FROM dernier\nUNION ALL\nSELECT \u0027Valeurs manquantes\u0027, nb_erreurs_valeurs_manquantes FROM dernier\nUNION ALL\nSELECT \u0027Fichier vide\u0027, nb_erreurs_fichier_vide FROM dernier;",
+    "visualization_settings":  {
+                                   "graph.dimensions":  [
+                                                            "type_erreur"
+                                                        ],
+                                   "graph.metrics":  [
+                                                         "nb_erreurs"
+                                                     ]
+                               }
+}

@@ -1,0 +1,21 @@
+{
+    "id_origine":  45,
+    "name":  "Alertes par atelier",
+    "display":  "bar",
+    "sql":  "SELECT\n  atelier,\n  COUNT(*) AS nb_alertes\nFROM gold_alertes\nWHERE etat_alerte = \u0027ACTIVE\u0027\nGROUP BY atelier\nORDER BY nb_alertes DESC;",
+    "visualization_settings":  {
+                                   "graph.x_axis.scale":  "ordinal",
+                                   "graph.dimensions":  [
+                                                            "atelier"
+                                                        ],
+                                   "timeline.selected_timeline_ids":  [
+
+                                                                      ],
+                                   "timeline.excluded_timeline_event_ids":  [
+
+                                                                            ],
+                                   "graph.metrics":  [
+                                                         "nb_alertes"
+                                                     ]
+                               }
+}

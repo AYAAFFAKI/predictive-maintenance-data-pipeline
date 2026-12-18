@@ -66,6 +66,9 @@ x-airflow-common:
     AIRFLOW__CORE__EXECUTION_API_SERVER_URL: 'http://airflow-apiserver:8080/execution/'
     AIRFLOW__API_AUTH__JWT_SECRET: ${AIRFLOW__API_AUTH__JWT_SECRET:-airflow_jwt_secret}
     AIRFLOW__API_AUTH__JWT_ISSUER: ${AIRFLOW__API_AUTH__JWT_ISSUER:-airflow}
+    AIRFLOW__CORE__DEFAULT_TASK_RETRIES: '2'
+    AIRFLOW__CORE__DEFAULT_TASK_RETRY_DELAY: '10'
+    AIRFLOW__CORE__DEFAULT_TASK_EXECUTION_TIMEOUT: '300'
     # yamllint disable rule:line-length
     # Use simple http server on scheduler for health checks
     # See https://airflow.apache.org/docs/apache-airflow/stable/administration-and-deployment/logging-monitoring/check-health.html#scheduler-health-check-server
@@ -76,12 +79,14 @@ x-airflow-common:
     _PIP_ADDITIONAL_REQUIREMENTS: ${_PIP_ADDITIONAL_REQUIREMENTS:-}
     # The following line can be used to set a custom config file, stored in the local config folder
     AIRFLOW_CONFIG: '/opt/airflow/config/airflow.cfg'
+    PYTHONPATH: '/opt/airflow'
   volumes:
     - ${AIRFLOW_PROJ_DIR:-.}/dags:/opt/airflow/dags
     - ${AIRFLOW_PROJ_DIR:-.}/logs:/opt/airflow/logs
     - ${AIRFLOW_PROJ_DIR:-.}/config:/opt/airflow/config
     - ${AIRFLOW_PROJ_DIR:-.}/plugins:/opt/airflow/plugins
     - ${AIRFLOW_PROJ_DIR:-.}/data:/opt/airflow/data
+    - ${AIRFLOW_PROJ_DIR:-.}/scripts:/opt/airflow/scripts:ro
   user: "${AIRFLOW_UID:-50000}:0"
   depends_on:
     &airflow-common-depends-on
@@ -124,7 +129,7 @@ services:
     <<: *airflow-common
     command: api-server
     ports:
-      - "8080:8080"
+      - "${AIRFLOW_PORT:-8080}:8080"
     healthcheck:
       test: ["CMD", "curl", "--fail", "http://localhost:8080/api/v2/monitor/health"]
       interval: 30s
@@ -334,5 +339,151 @@ services:
       airflow-init:
         condition: service_completed_successfully
 
+  # Premier remplissage : lance pipeline_projet et attend sa fin, pour que
+  # data/db/projet.db et les tables Gold existent avant l'initialisation de Metabase.
+  airflow-bootstrap:
+    <<: *airflow-common
+    entrypoint: /bin/bash
+    command:
+      - -c
+      - |
+        for i in $$(seq 1 30); do
+          airflow dags unpause pipeline_projet && break
+          echo "DAG pas encore charge, nouvel essai dans 10 s ($$i/30)"
+          sleep 10
+        done
+        airflow dags trigger pipeline_projet
+        for i in $$(seq 1 120); do
+          if [ "$$(airflow dags list-runs pipeline_projet --state success -o json | tr -d ' \n')" != "[]" ]; then
+            echo "pipeline_projet termine avec succes"
+            exit 0
+          fi
+          if [ "$$(airflow dags list-runs pipeline_projet --state failed -o json | tr -d ' \n')" != "[]" ]; then
+            echo "pipeline_projet a echoue"
+            exit 1
+          fi
+          sleep 10
+        done
+        echo "delai depasse"
+        exit 1
+    depends_on:
+      airflow-apiserver:
+        condition: service_healthy
+      airflow-scheduler:
+        condition: service_healthy
+      airflow-dag-processor:
+        condition: service_healthy
+    restart: "no"
+  mock-api:
+    build: ./mock_api
+    ports:
+      - "127.0.0.1:5000:5000"
+    environment:
+      API_DATA_DIR: /app/data/api
+    volumes:
+      - ${AIRFLOW_PROJ_DIR:-.}/data/api:/app/data/api:ro
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:5000/health')"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 5s
+    restart: always
+
+  # DataOps Phase 6a : n8n (alertes). Editeur : http://localhost:5678
+  # Depuis Airflow (réseau compose), n8n est joignable sur http://n8n:5678
+  n8n:
+    image: n8nio/n8n:3.4.4
+    ports:
+      - "127.0.0.1:5678:5678"
+    environment:
+      N8N_HOST: localhost
+      N8N_PORT: 5678
+      N8N_PROTOCOL: http
+      N8N_SECURE_COOKIE: 'false'
+      N8N_DIAGNOSTICS_ENABLED: 'false'
+      GENERIC_TIMEZONE: ${GENERIC_TIMEZONE:-UTC}
+      TZ: ${GENERIC_TIMEZONE:-UTC}
+    volumes:
+      - n8n-data:/home/node/.n8n
+      - ${AIRFLOW_PROJ_DIR:-.}/n8n:/import:ro
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q --spider http://localhost:5678/healthz || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    restart: always
+
+  # DataOps : import automatique (credential SMTP + workflows) dans n8n, une seule fois.
+  # Meme volume que n8n : les imports vont dans la base utilisee par le serveur.
+  n8n-init:
+    image: n8nio/n8n:3.4.4
+    depends_on:
+      n8n:
+        condition: service_healthy
+    volumes:
+      - n8n-data:/home/node/.n8n
+      - ${AIRFLOW_PROJ_DIR:-.}/n8n:/import:ro
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        for i in 1 2 3 4 5; do
+          n8n import:credentials --input=/import/credentials.json &&
+          n8n import:workflow --input=/import/alerte-pipeline.json &&
+          n8n import:workflow --input=/import/alerte-machine.json &&
+          n8n publish:workflow --id=xPTdnWzsd7UgcBTX &&
+          n8n publish:workflow --id=Xz3HXsO08StSCci2 && exit 0
+          echo "tentative $$i echouee, nouvel essai dans 15 s"
+          sleep 15
+        done
+        exit 1
+    restart: "no"
+  mailpit:
+    image: axllent/mailpit:v1.34.1
+    ports:
+      - "127.0.0.1:8025:8025"
+    restart: unless-stopped
+
+  # DataOps Phase 6e : Metabase (tableaux de bord). Interface : http://localhost:3000
+  # La base projet.db est montee en LECTURE SEULE (:ro) : Metabase ne peut rien modifier.
+  metabase:
+    image: metabase/metabase:v0.65.8.2
+    ports:
+      - "127.0.0.1:3000:3000"
+    environment:
+      MB_DB_FILE: /metabase-data/metabase.db
+      JAVA_TIMEZONE: ${GENERIC_TIMEZONE:-UTC}
+    volumes:
+      - metabase-data:/metabase-data
+      - ${AIRFLOW_PROJ_DIR:-.}/data/db:/data/db:ro
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q --spider http://localhost:3000/api/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 60s
+    restart: unless-stopped
+
+  # Initialisation unique de Metabase (compte admin, base, questions, tableaux de bord).
+  # Idempotent : relancer ne cree pas de doublons.
+  metabase-init:
+    image: python:3.12-slim
+    depends_on:
+      metabase:
+        condition: service_healthy
+      airflow-bootstrap:
+        condition: service_completed_successfully
+    environment:
+      METABASE_URL: http://metabase:3000
+      METABASE_ADMIN_EMAIL: ${METABASE_ADMIN_EMAIL:-admin@example.com}
+      METABASE_ADMIN_PASSWORD: ${METABASE_ADMIN_PASSWORD:-Admin12345}
+    volumes:
+      - ${AIRFLOW_PROJ_DIR:-.}/metabase:/app:ro
+    command: ["python", "/app/setup_metabase.py"]
+    restart: "no"
+
 volumes:
   postgres-db-volume:
+  n8n-data:
+  metabase-data:

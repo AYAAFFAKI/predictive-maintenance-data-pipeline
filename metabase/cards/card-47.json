@@ -1,0 +1,11 @@
+{
+    "id_origine":  47,
+    "name":  "Top 10 machines en alerte",
+    "display":  "table",
+    "sql":  "SELECT\n  machine_id,\n  nom_machine,\n  atelier,\n  COUNT(*) AS nb_alertes\nFROM gold_alertes\nWHERE etat_alerte = \u0027ACTIVE\u0027\nGROUP BY machine_id, nom_machine, atelier\nORDER BY nb_alertes DESC\nLIMIT 10;",
+    "visualization_settings":  {
+                                   "table.pivot":  false,
+                                   "table.pivot_column":  "atelier",
+                                   "table.cell_column":  "nb_alertes"
+                               }
+}

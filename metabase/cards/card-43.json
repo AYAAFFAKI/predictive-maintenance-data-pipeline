@@ -1,0 +1,22 @@
+{
+    "id_origine":  43,
+    "name":  "Runs par jour",
+    "display":  "bar",
+    "sql":  "SELECT date(date_debut) AS jour,\n       statut,\n       COUNT(*) AS nb_runs\nFROM pipeline_runs\nGROUP BY jour, statut\nORDER BY jour",
+    "visualization_settings":  {
+                                   "graph.x_axis.scale":  "timeseries",
+                                   "graph.dimensions":  [
+                                                            "jour",
+                                                            "statut"
+                                                        ],
+                                   "timeline.selected_timeline_ids":  [
+
+                                                                      ],
+                                   "timeline.excluded_timeline_event_ids":  [
+
+                                                                            ],
+                                   "graph.metrics":  [
+                                                         "nb_runs"
+                                                     ]
+                               }
+}

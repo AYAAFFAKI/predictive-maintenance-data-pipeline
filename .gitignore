@@ -7,3 +7,20 @@ data/staging/*
 data/landing/*
 data/stream/*
 config/airflow.cfg
+# Sources generees automatiquement
+/data/source/releves.csv
+/data/source/releves.json
+/data/source/releves.txt
+# Couches Medallion - donnees generees
+data/bronze/*
+!data/bronze/.gitkeep
+
+data/silver/*
+!data/silver/.gitkeep
+
+data/gold/*
+!data/gold/.gitkeep
+
+# Cache Python
+__pycache__/
+*.pyc

@@ -1,0 +1,11 @@
+{
+    "id_origine":  42,
+    "name":  "Derniers runs en echec ou hors SLA",
+    "display":  "table",
+    "sql":  "SELECT datetime(date_debut) AS debut,\n       dag_id,\n       statut,\n       ROUND(duree_s, 1) AS duree_s,\n       run_id\nFROM pipeline_runs\nWHERE statut IN (\u0027echec\u0027, \u0027succes_hors_sla\u0027)\nORDER BY date_debut DESC\nLIMIT 20",
+    "visualization_settings":  {
+                                   "table.pivot":  false,
+                                   "table.pivot_column":  "debut",
+                                   "table.cell_column":  "duree_s"
+                               }
+}

@@ -1,0 +1,17 @@
+{
+    "id_origine":  51,
+    "name":  "Taux de conformite (dernier run)",
+    "display":  "scalar",
+    "sql":  "SELECT taux_conformite_fichiers_pct\nFROM gold_qualite\nORDER BY date_execution DESC\nLIMIT 1;",
+    "visualization_settings":  {
+                                   "graph.dimensions":  [
+                                                            "execution"
+                                                        ],
+                                   "scalar.segments":  [
+
+                                                       ],
+                                   "graph.metrics":  [
+                                                         "taux_conformite_fichiers_pct"
+                                                     ]
+                               }
+}

@@ -1,0 +1,12 @@
+{
+    "id_origine":  40,
+    "name":  "Runs par statut",
+    "display":  "pie",
+    "sql":  "SELECT statut, COUNT(*) AS nb_runs\nFROM pipeline_runs\nGROUP BY statut\nORDER BY nb_runs DESC",
+    "visualization_settings":  {
+                                   "pie.metric":  "nb_runs",
+                                   "pie.dimension":  [
+                                                         "statut"
+                                                     ]
+                               }
+}
